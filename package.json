@@ -1,0 +1,23 @@
+{
+  "name": "sabarimala-online",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "start": "node server.js",
+    "test:auth": "node --test tests/server-auth.test.js",
+    "test:bot": "node --test --test-timeout=250000 tests/bot-fixes.test.js",
+    "test:8bots": "node --test --test-timeout=260000 tests/eight-bots.test.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "devDependencies": {
+    "@playwright/test": "^1.56.1",
+    "@types/node": "^24.10.1"
+  },
+  "dependencies": {
+    "playwright": "^1.56.1"
+  }
+}
