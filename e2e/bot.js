@@ -49,8 +49,13 @@ const LEAN_BROWSER_ARGS = [
     '--no-first-run',
     '--mute-audio',
     '--metrics-recording-only',
-    '--disable-features=IsolateOrigins,site-per-process', // fewer renderer processes
+    ...(process.env.LOW_MEM_FLAGS === '0' ? ['--disable-features=IsolateOrigins,site-per-process'] : []), // fewer renderer processes
     ...(LITE_MODE ? ['--blink-settings=imagesEnabled=false'] : []),
+    ...(process.env.LOW_MEM_FLAGS !== '0' ? [
+        '--enable-low-end-device-mode',        // Chromium's own small-memory mode: smaller caches and buffers
+        '--js-flags=--max-old-space-size=160', // a page's JavaScript heap may not grow beyond 160 MB
+        '--disable-features=IsolateOrigins,site-per-process,BackForwardCache,TranslateUI,AutofillServerCommunication',
+    ] : []),
 ];
 const ANALYTICS_RE = /(google-analytics|googletagmanager|doubleclick|facebook\.net|hotjar|clarity\.ms)/i;
 
@@ -90,9 +95,14 @@ function memoryInfo() {
 }
 
 // ---- how many browser sessions may be open at once ----
+const BASE_MB = Number(process.env.BASE_MB) || 220;          // Node + the shared Chromium itself
+const SESSION_MB = Number(process.env.SESSION_MB) || 65;     // one open bot session (measured: 4 bots = about 500 MB)
 const MIN_FREE_MB = Number(process.env.MIN_FREE_MB) || 110;
+// The first GUARANTEED_SESSIONS bots NEVER wait in a queue (the memory check below is skipped for them).
+// Only bots beyond that wait for free memory. The safety valve (CRITICAL_FREE_MB) still protects the server.
+const GUARANTEED_SESSIONS = Number(process.env.GUARANTEED_SESSIONS) || 8;
 const MAX_SESSIONS = Number(process.env.MAX_BROWSER_SESSIONS)
-    || Math.max(8, Math.min(30, Math.floor((memoryInfo().limitMB - 250) / 80))); // at least 8 bots at once; ~250 MB for Node + Chromium, ~80 MB per session
+    || Math.max(GUARANTEED_SESSIONS, Math.min(30, Math.floor((memoryInfo().limitMB - BASE_MB) / SESSION_MB))); // never fewer than 8 bots at once
 let sessionsActive = 0;
 let sessionsWaiting = 0;
 
@@ -103,7 +113,7 @@ async function acquireSessionSlot(isStopped, onFirstWait) {
         for (;;) {
             if (isStopped()) throw new Error('Stopped');
             const mem = memoryInfo();
-            if (sessionsActive < MAX_SESSIONS && mem.freeMB >= MIN_FREE_MB) {
+            if (sessionsActive < MAX_SESSIONS && (sessionsActive < GUARANTEED_SESSIONS || mem.freeMB >= MIN_FREE_MB)) {
                 sessionsActive++;
                 let released = false;
                 return () => { if (!released) { released = true; sessionsActive--; } };
@@ -127,7 +137,7 @@ function getSystemStats() {
 
 // ---- safety valve: if memory is almost gone, close the OLDEST browser session instead of letting the
 // operating system kill the whole server. That bot reopens its session when memory is free again. ----
-const CRITICAL_FREE_MB = Number(process.env.CRITICAL_FREE_MB) || 60;
+const CRITICAL_FREE_MB = Number(process.env.CRITICAL_FREE_MB) || 45;
 const liveSessions = new Set();
 setInterval(() => {
     if (!liveSessions.size) return;
@@ -163,6 +173,20 @@ setInterval(() => {
         }
     }
 }, 60000).unref();
+
+// Logins of all bots go through one line, a few seconds apart (a burst of simultaneous logins from one IP looks like an attack).
+const LOGIN_GAP_MS = Number(process.env.LOGIN_GAP_MS) || 2500;
+let lastLoginAt = 0;
+let loginLine = Promise.resolve();
+function waitLoginTurn() {
+    const turn = loginLine.then(async () => {
+        const pause = lastLoginAt + LOGIN_GAP_MS - Date.now();
+        if (pause > 0) await new Promise((r) => setTimeout(r, pause));
+        lastLoginAt = Date.now();
+    });
+    loginLine = turn.catch(() => {});
+    return turn;
+}
 
 async function getSharedBrowser(headless, useInstalledChrome) {
     const key = `${headless ? 'headless' : 'window'}|${useInstalledChrome ? 'chrome' : 'chromium'}`;
@@ -2597,8 +2621,8 @@ function createBot(botId) {
         console.log(`Build: low-memory v4 (bot.js). Up to ${MAX_SESSIONS} browser sessions at once, lite mode ${LITE_MODE ? 'on' : 'off'}.`);
         {
             const m = memoryInfo();
-            const need = 250 + MAX_SESSIONS * 90;
-            if (m.limitMB < need) console.log(`⚠️ Memory: this server has ${m.limitMB} MB, but ${MAX_SESSIONS} open browser sessions need about ${need} MB. If all bots are in the browser at once, the oldest session is closed and reopened when memory is free. For 8 bots use at least 1.5 GB, or set MAX_BROWSER_SESSIONS lower.`);
+            const need = BASE_MB + Math.min(MAX_SESSIONS, GUARANTEED_SESSIONS) * SESSION_MB;
+            console.log(`Memory: ${m.limitMB} MB total, ${m.usedMB} MB used. The first ${GUARANTEED_SESSIONS} bots start without waiting (about ${need} MB when all are open). If memory ever runs out, the oldest browser session is closed and reopened, so the server does not crash.`);
         }
         STOPPED = false;
         // The same bot object is reused for every Start, so everything left over from the previous run is cleared here:
