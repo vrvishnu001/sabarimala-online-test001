@@ -178,6 +178,20 @@ async function recycleSharedBrowserIfIdle() {
     return closed;
 }
 
+// Logins of all bots go through one line, a few seconds apart (a burst of simultaneous logins from one IP looks like an attack).
+const LOGIN_GAP_MS = Number(process.env.LOGIN_GAP_MS) || 2500;
+let lastLoginAt = 0;
+let loginLine = Promise.resolve();
+function waitLoginTurn() {
+    const turn = loginLine.then(async () => {
+        const pause = lastLoginAt + LOGIN_GAP_MS - Date.now();
+        if (pause > 0) await new Promise((r) => setTimeout(r, pause));
+        lastLoginAt = Date.now();
+    });
+    loginLine = turn.catch(() => {});
+    return turn;
+}
+
 async function getSharedBrowser(headless, useInstalledChrome) {
     const key = `${headless ? 'headless' : 'window'}|${useInstalledChrome ? 'chrome' : 'chromium'}`;
     const entry = sharedBrowsers.get(key);
@@ -916,6 +930,7 @@ function createBot(botId) {
      * then clear the wishlist if it has an item. Runs at the start of EVERY round.
      */
     async function loginAndOpenBookingPage(page, remaining) {
+        await waitLoginTurn(); // other bots log in one at a time, a few seconds apart
         await page.goto('https://sabarimalaonline.org/#/darshan');
 
         let needLogin = false;
@@ -2635,6 +2650,20 @@ function createBot(botId) {
             if (m.limitMB < need) console.log(`⚠️ Memory: this server has ${m.limitMB} MB, but ${MAX_SESSIONS} open browser sessions need about ${need} MB. If all bots are in the browser at once, the oldest session is closed and reopened when memory is free. For 8 bots use at least 1.5 GB, or set MAX_BROWSER_SESSIONS lower.`);
         }
         STOPPED = false;
+        // The same bot object is reused for every Start, so everything left over from the previous run is cleared here:
+        // a Start after a Stop behaves exactly like the very first start.
+        cartBlockedStreak = 0;
+        wishlistExpected = false;
+        wishlistExpectTries = 0;
+        wishlistAddOk = 0;
+        wishlistTouched = false;
+        cartCalls = [];
+        slotApiDiagnostics = [];
+        diagListeners = null;
+        resumeFailedBefore = false;
+        killedForMemory = '';
+        lastTransactionId = '';
+        lastDate = ''; lastSlot = '';
         USERNAME = cfg.username; PASSWORD = cfg.password;
         TARGET_DATES = cfg.dates;
         PILGRIM_ROWS = cfg.pilgrimRows;
