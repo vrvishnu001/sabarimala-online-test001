@@ -164,20 +164,6 @@ setInterval(() => {
     }
 }, 60000).unref();
 
-/** Closes the shared Chromium when no bot has a session open (like stopping and starting the whole program). */
-async function recycleSharedBrowserIfIdle() {
-    if (sessionsActive > 0 || liveSessions.size > 0) return false; // other bots are using it
-    let closed = false;
-    for (const [key, e] of sharedBrowsers) {
-        if (e.browser) {
-            sharedBrowsers.delete(key); // removed first: the next session launches a brand-new Chromium
-            await e.browser.close().catch(() => {});
-            closed = true;
-        }
-    }
-    return closed;
-}
-
 async function getSharedBrowser(headless, useInstalledChrome) {
     const key = `${headless ? 'headless' : 'window'}|${useInstalledChrome ? 'chrome' : 'chromium'}`;
     const entry = sharedBrowsers.get(key);
@@ -261,24 +247,10 @@ function createBot(botId) {
     };
     let slotApiDiagnostics = [];
     let cartCalls = [];          // this session's cart / wishlist API calls: { path, status, body } (what the site really answered)
-    // The site's firewall can answer the wishlist request (getCartDetails) with HTTP 403 "Access Denied" when this
-    // session / IP made many requests. While blocked, reloading does not help (and prolongs the block). What works is
-    // what a first start does: a quiet pause, then a brand-new browser and a fresh login.
-    const CART_BLOCK_WAITS_MS = [30000, 60000, 120000]; // pause before fresh start 1, 2, 3
-    let cartBlockedStreak = 0;
-    function cartBlockedRestart(why) {
-        if (cartBlockedStreak >= CART_BLOCK_WAITS_MS.length) { cartBlockedStreak = 0; return null; }
-        const wait = CART_BLOCK_WAITS_MS[cartBlockedStreak++];
-        console.log(`🚫 ${why} The site is blocking this session for now and reloading does not help. Closing this browser and starting again like a first start after ${wait / 1000}s (${cartBlockedStreak}/${CART_BLOCK_WAITS_MS.length}).`);
-        const e = new Error(`The site refused the wishlist request. Restarting like a first start after ${wait / 1000}s.`);
-        e.coolDownMs = wait;
-        e.restartBrowser = true;
-        return e;
-    }
     let wishlistExpected = false; // an Add to Wishlist was accepted and the item has not been booked/cleared yet
     let wishlistExpectTries = 0;
     const FRESH_START_TRIES = 3;       // how many fresh starts (after a pause) are tried when the expected item is not shown
-    const FRESH_START_WAIT_MS = 20000; // the pause before such a fresh start
+    const FRESH_START_WAIT_MS = 10000; // the pause before such a fresh start
     let wishlistAddOk = 0;       // number of accepted "Add to Wishlist" calls in this bot's life
     let wishlistTouched = false; // "Add to Wishlist" succeeded earlier: after a restart the wishlist is checked MORE patiently
 
@@ -547,7 +519,6 @@ function createBot(botId) {
         const MAX_EDITS_PER_PILGRIM = 3;
         const editCounts = new Map();
         let forceCooldown = false;
-        let needBrowserRecycle = false; // set by an error that wants a brand-new Chromium (the site is blocking)
         let nextWaitMs = 0; // set by an error that wants a longer pause before the next fresh start
         let pendingStreak = 0;              // the "pending booking / quota" message in a row
         const PENDING_STREAK_MAX = 3;       // after this many in a row: restart from login instead of retrying here // true when only skipped pilgrims are left (wait before trying them again)
@@ -716,7 +687,6 @@ function createBot(botId) {
 
                         failures++;
                         nextWaitMs = (err && err.coolDownMs) || 0;
-                        if (err && err.restartBrowser) needBrowserRecycle = true;
                         // Pilgrims that were "in progress" in this round go back to waiting.
                         setStatus(remaining, 'pending', { slot: '', date: '' });
                         if (err && err.skipUser) setStep(`Round ${round}: previous booking not availed. Restarting from login`);
@@ -754,14 +724,6 @@ function createBot(botId) {
             }
 
             if (STOPPED || remaining.length === 0) break;
-
-            if (needBrowserRecycle) {
-                needBrowserRecycle = false;
-                const closed = await recycleSharedBrowserIfIdle();
-                console.log(closed
-                    ? '♻️ The browser program was closed completely. The next session starts a brand-new one (like pressing Start again).'
-                    : 'ℹ️ Other bots are using the shared browser, so only this bot\'s session was closed. It starts a brand-new session after the pause.');
-            }
 
             if (failures > MAX_RETRIES || forceCooldown) {
                 console.log(forceCooldown
@@ -810,9 +772,7 @@ function createBot(botId) {
             await page.waitForSelector(ROUTE_SELECTOR, { state: 'visible', timeout: ACTION_TIMEOUT_MS });
             const cart = await cartAnswer;
             if (cart && cart.status() >= 400) {
-                const be = cartBlockedRestart(`The site refused to show the wishlist (HTTP ${cart.status()}).`);
-                if (be) throw be;
-                console.log('⚠️ The site still refuses the wishlist request after several fresh starts. Continuing.');
+                console.log(`⚠️ The site refused the wishlist request (HTTP ${cart.status()}), so the wishlist could not be read this time. Continuing.`);
             }
             wl = await quickWishlistCheck(page, remaining, cart ? 4000 : WISHLIST_WAIT_MS);
             if (wl && wl.resumed) return wl.resumed;
@@ -916,6 +876,7 @@ function createBot(botId) {
      * then clear the wishlist if it has an item. Runs at the start of EVERY round.
      */
     async function loginAndOpenBookingPage(page, remaining) {
+        await waitLoginTurn(); // other bots log in one at a time, a few seconds apart
         await page.goto('https://sabarimalaonline.org/#/darshan');
 
         let needLogin = false;
@@ -1227,9 +1188,7 @@ function createBot(botId) {
 
             const handleRefused = () => {
                 const c = latestCart();
-                const be = cartBlockedRestart(`The site refused the wishlist request (${c.path} -> ${c.status}).`);
-                if (be) throw be;
-                console.log(`⚠️ The site still refuses the wishlist request (${c.path} -> ${c.status}) after ${CART_BLOCK_WAITS_MS.length} fresh starts, so it cannot be read. Continuing to date selection.`);
+                console.log(`⚠️ The site refused the wishlist request (${c.path} -> ${c.status}), so the wishlist could not be read this time. Continuing; it is checked again at date selection and after Add to Wishlist.`);
                 wishlistExpected = false;
             };
             if (!found && serverRefused()) {
@@ -1255,7 +1214,7 @@ function createBot(botId) {
                 if (!found && serverRefused()) break; // a refusal after the reload: handled below
             }
             wishlistTouched = false;
-            if (found) { wishlistExpected = false; cartBlockedStreak = 0; }
+            if (found) wishlistExpected = false;
             if (found && !(await clearBtn.isVisible().catch(() => false))) {
                 console.log('ℹ️ The wishlist shows an item; waiting for its "Clear Wishlist" button...');
                 await appears(5000);
@@ -1265,7 +1224,6 @@ function createBot(botId) {
                 await describeWishlist(page, 'final');
 
                 if (serverSaysEmpty()) {
-                    cartBlockedStreak = 0;
                     wishlistExpected = false; // nothing is there (never added, already booked or already cleared)
                     console.log('Wishlist is empty (confirmed by the site). Continuing to date selection.');
                     return;
@@ -2302,7 +2260,8 @@ function createBot(botId) {
                 if (!inWishlistBox) return { type: 'popup', text: '' };
             }
             // No error, and the item now shows in the wishlist box (right corner) with its Proceed button.
-            if ((await wishlistProceed.isVisible().catch(() => false)) && (await wishlistShowsItem(page))) {
+            // (the box's Proceed button counts even if the page marks it hidden: it is clicked directly later)
+            if ((await page.locator('#wishlist-box button:has-text("Proceed")').count()) > 0 && (await wishlistShowsItem(page))) {
                 return { type: 'wishlist', text: '' };
             }
 
@@ -2433,7 +2392,9 @@ function createBot(botId) {
                 await page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => {});
             }
 
-            const wishlistProceed = box.locator('button:has-text("Proceed")').first();
+            // The item is in the wishlist box (right side of the page). Its Proceed button counts whether the page
+            // shows it or hides it: hidden / disabled buttons are handled when clicking (see clickFirstProceed).
+            const proceedInBox = box.locator('button:has-text("Proceed")');
             const deadline = Date.now() + (n === 1 ? 8000 : 15000);
             let ready = false;
             while (Date.now() < deadline) {
@@ -2441,21 +2402,20 @@ function createBot(botId) {
                 const msg = await visibleSiteMessage(page);
                 const known = msg && siteMessageError(msg);
                 if (known) { console.log(`⚠️ Site message: ${msg}`); throw known; }
-                if ((await wishlistProceed.isVisible().catch(() => false)) && (await wishlistShowsItem(page))) { ready = true; break; }
+                if ((await proceedInBox.count()) > 0) { ready = true; break; }
                 await page.waitForTimeout(300);
             }
             if (!ready) {
                 const c = cartCalls[cartCalls.length - 1];
                 if (c && (c.status === 'failed' || c.status >= 400)) {
-                    const be = cartBlockedRestart(`The wishlist box cannot load: the site refused ${c.path} (${c.status}).`);
-                    if (be) throw be;
+                    console.log(`ℹ️ The site refused ${c.path} (${c.status}), which is why the wishlist box shows nothing.`);
                 }
                 lastWhy = 'The wishlist box does not show the item or its Proceed button';
                 continue;
             }
 
-            // The red slot message is filled in a moment after the box appears.
-            await page.waitForTimeout(SLOT_MSG_SETTLE_MS);
+            // Slot check: the red slot message ("Slot Unavailable") means the slot cannot be booked -> clear the wishlist.
+            await page.waitForTimeout(SLOT_MSG_SETTLE_MS); // the message is filled in a moment after the box appears
             const slotMsg = await box.locator('#slotMsg').first().innerText({ timeout: 1500 })
                 .then((t) => t.replace(/\s+/g, ' ').trim()).catch(() => '');
             if (slotMsg) {
@@ -2469,9 +2429,9 @@ function createBot(botId) {
                 throw e;
             }
 
-            console.log(`Clicking Proceed in the wishlist box (try ${n}/${WISHLIST_REFRESH_TRIES}).`);
+            console.log(`Slot is available. Clicking Proceed in the wishlist box (try ${n}/${WISHLIST_REFRESH_TRIES}).`);
             try {
-                await clickFirstProceed(page, wishlistProceed);
+                await clickFirstProceed(page, null);
                 return;
             } catch (e) {
                 if (e && (e.restartFromDate || e.skipUser)) throw e; // a known site message
@@ -2479,7 +2439,7 @@ function createBot(botId) {
             }
         }
         await dumpWishlistDiagnostics(page, 'wishlist Proceed not usable');
-        const giveUp = new Error(`The wishlist Proceed could not be used after ${WISHLIST_REFRESH_TRIES} tries with page refresh (${lastWhy}). Restarting like a first start after a ${FRESH_START_WAIT_MS / 1000}s pause; the wishlist is checked there.`);
+        const giveUp = new Error(`The wishlist Proceed could not be used after ${WISHLIST_REFRESH_TRIES} tries with page refresh (${lastWhy}). Restarting from login after a ${FRESH_START_WAIT_MS / 1000}s pause; the wishlist is checked there.`);
         giveUp.coolDownMs = FRESH_START_WAIT_MS;
         throw giveUp;
     }
@@ -2512,33 +2472,40 @@ function createBot(botId) {
      */
     async function clickFirstProceed(page, preferredButton) {
         const startUrl = page.url();
-        const all = page.locator('button:visible:has-text("Proceed")');
+        const all = page.locator('button:has-text("Proceed")'); // visible AND hidden ones
 
-        // Describe every visible Proceed button (this is what the log shows if something goes wrong).
+        // Describe every Proceed button on the page (this is what the log shows if something goes wrong).
         const infos = await all.evaluateAll((els) => els.map((el, index) => ({
             index,
             id: el.id || '',
-            cls: (el.className || '').toString().trim().slice(0, 40),
+            visible: !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length),
+            disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true',
             inPopup: !!el.closest('.cdk-overlay-container, mat-dialog-container, .modal, [role="dialog"], .feedback_form, .pop-up'),
             inWishlist: !!el.closest('#wishlist-box'),
         })));
-        console.log(`Visible "Proceed" button(s): ${infos.length ? infos.map((i) => `#${i.index}${i.inPopup ? ' popup' : ''}${i.inWishlist ? ' wishlist-box' : ''}${i.id ? ' id=' + i.id : ''}`).join(' | ') : 'none'}`);
+        console.log(`"Proceed" button(s) on the page: ${infos.length ? infos.map((i) => `#${i.index}${i.inPopup ? ' popup' : ''}${i.inWishlist ? ' wishlist-box' : ''}${i.visible ? '' : ' HIDDEN'}${i.disabled ? ' DISABLED' : ''}${i.id ? ' id=' + i.id : ''}`).join(' | ') : 'none'}`);
 
-        // Order: popup buttons first, then other buttons, the wishlist box last; later in the page first.
-        const rank = (i) => (i.inPopup ? 0 : (i.inWishlist ? 2 : 1));
-        const order = infos.slice().sort((x, y) => rank(x) - rank(y) || y.index - x.index).map((i) => all.nth(i.index));
-        if (preferredButton) order.unshift(preferredButton); // e.g. the wishlist's own Proceed when continuing a wishlist item
-        if (order.length === 0) throw new Error('No "Proceed" button is visible.');
+        // Order: enabled + visible buttons first (popup, then other, the wishlist box last), then enabled HIDDEN
+        // buttons, then disabled ones. Later in the page first inside each group.
+        const rank = (i) => (i.disabled ? 6 : 0) + (i.visible ? 0 : 3) + (i.inPopup ? 0 : (i.inWishlist ? 2 : 1));
+        const order = infos.slice().sort((x, y) => rank(x) - rank(y) || y.index - x.index).map((i) => ({ button: all.nth(i.index), visible: i.visible }));
+        if (preferredButton) order.unshift({ button: preferredButton, visible: await preferredButton.isVisible().catch(() => false) });
+        if (order.length === 0) throw new Error('No "Proceed" button was found on the page.');
 
-        const attempts = Math.min(order.length, 3);
+        const attempts = Math.min(order.length, 4);
         for (let n = 0; n < attempts; n++) {
-            const button = order[n];
-            let how = 'clicked';
-            try {
-                await button.click({ timeout: 3500 });
-            } catch (e) {
-                // Covered by another element: click it directly inside the page.
-                how = 'clicked directly in the page (it was covered)';
+            const { button, visible } = order[n];
+            let how;
+            if (visible) {
+                how = 'clicked';
+                try {
+                    await button.click({ timeout: 3500 });
+                } catch (e) {
+                    how = 'clicked directly in the page (it was covered)'; // covered by another element
+                    await button.evaluate((el) => el.click()).catch(() => {});
+                }
+            } else {
+                how = 'was hidden, so it was clicked directly in the page';
                 await button.evaluate((el) => el.click()).catch(() => {});
             }
             console.log(`Proceed button ${n + 1}/${attempts} ${how}. Checking that the page moves on...`);
@@ -2552,7 +2519,7 @@ function createBot(botId) {
 
                 const moved = page.url() !== startUrl
                     || (await page.locator(ROUTE_SELECTOR).count()) === 0
-                    || !(await button.isVisible().catch(() => false));
+                    || (visible && !(await button.isVisible().catch(() => false)));
                 if (moved) { console.log('Clicked first "Proceed". The page moved on.'); return; }
                 await page.waitForTimeout(300);
             }
@@ -2612,7 +2579,6 @@ function createBot(botId) {
         }
 
         wishlistExpected = false;
-        cartBlockedStreak = 0;
         console.log('--- ✅ BOOKING CONFIRMED FOR THIS ROUND ---');
     }
 
@@ -2635,6 +2601,19 @@ function createBot(botId) {
             if (m.limitMB < need) console.log(`⚠️ Memory: this server has ${m.limitMB} MB, but ${MAX_SESSIONS} open browser sessions need about ${need} MB. If all bots are in the browser at once, the oldest session is closed and reopened when memory is free. For 8 bots use at least 1.5 GB, or set MAX_BROWSER_SESSIONS lower.`);
         }
         STOPPED = false;
+        // The same bot object is reused for every Start, so everything left over from the previous run is cleared here:
+        // a Start after a Stop behaves exactly like the very first start.
+        wishlistExpected = false;
+        wishlistExpectTries = 0;
+        wishlistAddOk = 0;
+        wishlistTouched = false;
+        cartCalls = [];
+        slotApiDiagnostics = [];
+        diagListeners = null;
+        resumeFailedBefore = false;
+        killedForMemory = '';
+        lastTransactionId = '';
+        lastDate = ''; lastSlot = '';
         USERNAME = cfg.username; PASSWORD = cfg.password;
         TARGET_DATES = cfg.dates;
         PILGRIM_ROWS = cfg.pilgrimRows;
