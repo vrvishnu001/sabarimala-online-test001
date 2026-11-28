@@ -8,9 +8,15 @@ const os = require('os');
 const fs = require('fs');
 
 const MB = 1024 * 1024;
-// The booking site. Only change this to point the bots at a staging copy or a local test copy.
-const SITE = String(process.env.SABARI_SITE || 'https://sabarimalaonline.org').replace(/\/+$/, '');
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Keeps the debug/ folder small (8+ bots would fill the disk with screenshots): only the newest `keep` files stay. */
+function pruneDebugFolder(keep) {
+    try {
+        const files = fs.readdirSync('debug').map((f) => ({ f, t: fs.statSync(`debug/${f}`).mtimeMs })).sort((a, b) => b.t - a.t);
+        files.slice(keep).forEach((x) => { try { fs.unlinkSync(`debug/${x.f}`); } catch (e) { /* ignore */ } });
+    } catch (e) { /* no folder yet */ }
+}
 
 // ---------------------------------------------------------------------------------------------
 // Built for a SMALL server (e.g. 1 GB RAM) running many bots at once.
@@ -44,36 +50,9 @@ const LEAN_BROWSER_ARGS = [
     '--mute-audio',
     '--metrics-recording-only',
     '--disable-features=IsolateOrigins,site-per-process', // fewer renderer processes
-    // The date check reloads the page every ~7 s for hours. Without this flag V8 keeps the garbage of every
-    // old page until memory is short: measured, 8 sessions grew from 0.6 GB to 1.9 GB in a few minutes.
-    // With it they stay flat (~0.65 GB). It only changes the JavaScript engine, the site cannot see it.
-    '--js-flags=--optimize-for-size',
     ...(LITE_MODE ? ['--blink-settings=imagesEnabled=false'] : []),
 ];
 const ANALYTICS_RE = /(google-analytics|googletagmanager|doubleclick|facebook\.net|hotjar|clarity\.ms)/i;
-
-/**
- * How many wishlist items does the site's own answer (getCartDetails) list? null = answer not readable.
- * Items are recognised by carrying a date (dd-mm-yyyy / dd/mm/yyyy / yyyy-mm-dd), whatever the field names are.
- */
-function countServerItems(text) {
-    let data;
-    try { data = JSON.parse(text); } catch (e) { return null; }
-    const dateRe = /\b(\d{2}[-/]\d{2}[-/]\d{4}|\d{4}-\d{2}-\d{2})\b/;
-    let best = 0;
-    const walk = (v, depth) => {
-        if (v == null || depth > 6) return;
-        if (Array.isArray(v)) {
-            const withDate = v.filter((x) => x && typeof x === 'object' && Object.values(x).some((y) => typeof y === 'string' && dateRe.test(y))).length;
-            best = Math.max(best, withDate);
-            v.forEach((x) => walk(x, depth + 1));
-        } else if (typeof v === 'object') {
-            Object.values(v).forEach((x) => walk(x, depth + 1));
-        }
-    };
-    walk(data, 0);
-    return best;
-}
 
 // ---- memory reading (works inside Docker/Railway: reads the container limit, not the host's RAM) ----
 function readNumber(file) {
@@ -112,25 +91,10 @@ function memoryInfo() {
 
 // ---- how many browser sessions may be open at once ----
 const MIN_FREE_MB = Number(process.env.MIN_FREE_MB) || 110;
-// Measured on a page with a few thousand DOM nodes: ~60-70 MB per open session, ~110 MB for the empty shared
-// Chromium, plus Node itself. 85 MB per session leaves headroom for the heavier real page.
-const SESSION_MB = Number(process.env.SESSION_MB) || 85;
-const BASE_MB = Number(process.env.BASE_MB) || 250;
 const MAX_SESSIONS = Number(process.env.MAX_BROWSER_SESSIONS)
-    || Math.max(1, Math.min(30, Math.floor((memoryInfo().limitMB - BASE_MB) / SESSION_MB)));
+    || Math.max(8, Math.min(30, Math.floor((memoryInfo().limitMB - 250) / 80))); // at least 8 bots at once; ~250 MB for Node + Chromium, ~80 MB per session
 let sessionsActive = 0;
 let sessionsWaiting = 0;
-
-// A session that was just opened is still growing (the page is loading), so the free-memory reading does not
-// show its full cost yet. While it warms up, half of its expected size is reserved, so ten bots starting
-// together cannot all see "plenty free" and then run out of memory a few seconds later.
-const WARMUP_MS = 25000;
-const recentOpens = [];
-function warmupReserveMB() {
-    const cutoff = Date.now() - WARMUP_MS;
-    while (recentOpens.length && recentOpens[0] < cutoff) recentOpens.shift();
-    return Math.round(recentOpens.length * SESSION_MB * 0.5);
-}
 
 /** Waits (politely) until a session slot AND enough free memory exist. Returns a function that gives the slot back. */
 async function acquireSessionSlot(isStopped, onFirstWait) {
@@ -139,9 +103,8 @@ async function acquireSessionSlot(isStopped, onFirstWait) {
         for (;;) {
             if (isStopped()) throw new Error('Stopped');
             const mem = memoryInfo();
-            if (sessionsActive < MAX_SESSIONS && mem.freeMB - warmupReserveMB() >= MIN_FREE_MB) {
+            if (sessionsActive < MAX_SESSIONS && mem.freeMB >= MIN_FREE_MB) {
                 sessionsActive++;
-                recentOpens.push(Date.now());
                 let released = false;
                 return () => { if (!released) { released = true; sessionsActive--; } };
             }
@@ -166,28 +129,14 @@ function getSystemStats() {
 // operating system kill the whole server. That bot reopens its session when memory is free again. ----
 const CRITICAL_FREE_MB = Number(process.env.CRITICAL_FREE_MB) || 60;
 const liveSessions = new Set();
-/**
- * One check of the safety valve (runs every 5 s; freeOverride is only for tests).
- * Sessions that are in the middle of checkout/payment are marked `critical` and are spared: cutting one off
- * could leave a payment half done. Only if memory is truly gone (under half the limit) is one cut off too.
- */
-function memoryValveTick(freeOverride) {
-    if (!liveSessions.size) return null;
-    const free = freeOverride != null ? freeOverride : memoryInfo().freeMB;
-    if (free >= CRITICAL_FREE_MB) return null;
-    const oldestOf = (onlyIdle) => {
-        let oldest = null;
-        for (const sess of liveSessions) {
-            if (onlyIdle && sess.critical) continue;
-            if (!oldest || sess.startedAt < oldest.startedAt) oldest = sess;
-        }
-        return oldest;
-    };
-    const victim = oldestOf(true) || (free < CRITICAL_FREE_MB / 2 ? oldestOf(false) : null);
-    if (victim) victim.kill(`only ${free} MB free`);
-    return victim;
-}
-setInterval(() => memoryValveTick(), 5000).unref();
+setInterval(() => {
+    if (!liveSessions.size) return;
+    const mem = memoryInfo();
+    if (mem.freeMB >= CRITICAL_FREE_MB) return;
+    let oldest = null;
+    for (const sess of liveSessions) if (!oldest || sess.startedAt < oldest.startedAt) oldest = sess;
+    if (oldest) oldest.kill(`only ${mem.freeMB} MB free`);
+}, 5000).unref();
 
 // ---- open sessions ~1 s apart ----
 const OPEN_GAP_MS = Number(process.env.OPEN_GAP_MS) || 1200;
@@ -200,7 +149,34 @@ async function staggerOpen() {
 }
 
 // ---- the one shared Chromium ----
+// Chromium slowly grows over many hours. When every bot is idle (waiting out a cool-down) and the browser is
+// older than BROWSER_RECYCLE_MS, it is closed; the next session starts a fresh, small one.
+const BROWSER_RECYCLE_MS = (Number(process.env.BROWSER_RECYCLE_MIN) || 30) * 60 * 1000;
 const sharedBrowsers = new Map(); // "headless|chrome" -> { browser } or { launching }
+
+setInterval(() => {
+    if (sessionsActive > 0 || sessionsWaiting > 0 || liveSessions.size > 0) return;
+    for (const [key, e] of sharedBrowsers) {
+        if (e.browser && Date.now() - e.startedAt > BROWSER_RECYCLE_MS) {
+            sharedBrowsers.delete(key); // removed first, so the next session launches a new one
+            e.browser.close().catch(() => {});
+        }
+    }
+}, 60000).unref();
+
+/** Closes the shared Chromium when no bot has a session open (like stopping and starting the whole program). */
+async function recycleSharedBrowserIfIdle() {
+    if (sessionsActive > 0 || liveSessions.size > 0) return false; // other bots are using it
+    let closed = false;
+    for (const [key, e] of sharedBrowsers) {
+        if (e.browser) {
+            sharedBrowsers.delete(key); // removed first: the next session launches a brand-new Chromium
+            await e.browser.close().catch(() => {});
+            closed = true;
+        }
+    }
+    return closed;
+}
 
 async function getSharedBrowser(headless, useInstalledChrome) {
     const key = `${headless ? 'headless' : 'window'}|${useInstalledChrome ? 'chrome' : 'chromium'}`;
@@ -211,20 +187,12 @@ async function getSharedBrowser(headless, useInstalledChrome) {
     const launching = (async () => {
         const opts = { headless, args: LEAN_BROWSER_ARGS };
         if (useInstalledChrome) opts.channel = 'chrome';
-        let browser;
-        for (let attempt = 1; ; attempt++) {
-            try { browser = await chromium.launch(opts); break; }
-            catch (e) {
-                // EAGAIN / ENOMEM = the system is out of processes or memory for a moment: wait and try again.
-                if (attempt >= 4 || !/EAGAIN|ENOMEM|Resource temporarily unavailable/i.test(String(e && e.message))) throw e;
-                await wait(attempt * 3000);
-            }
-        }
+        const browser = await chromium.launch(opts);
         browser.on('disconnected', () => {
             const cur = sharedBrowsers.get(key);
             if (cur && cur.browser === browser) sharedBrowsers.delete(key); // crashed: the next session relaunches it
         });
-        sharedBrowsers.set(key, { browser });
+        sharedBrowsers.set(key, { browser, startedAt: Date.now() });
         return browser;
     })();
     sharedBrowsers.set(key, { launching });
@@ -245,18 +213,6 @@ function createBot(botId) {
     let STOPPED = false;
     let killedForMemory = ''; // set when the memory safety valve closed this bot's session
     let activeContext = null; // this bot's current browser context (its own session inside the shared Chromium)
-    let currentLive = null;   // this bot's entry in liveSessions (so checkout can mark itself "do not cut off")
-    const setCritical = (on) => { if (currentLive) currentLive.critical = !!on; };
-
-    // Wishlist bookkeeping across browser sessions:
-    //  - lastCart:            the latest answer of the site's wishlist request (getCartDetails) while on the booking page
-    //  - bookingPageOpenedAt: when this session opened the booking page (only answers after that count)
-    //  - wishlistMayExist:    "Add to Wishlist" was clicked and nothing has settled it yet (not booked, not cleared,
-    //                         not seen empty after a double-check). While true, an "empty" wishlist is not trusted.
-    let lastCart = null;
-    let cartCalls = [];      // the last wishlist/cart requests of this session: { path, status, body, serverItems, at }
-    let bookingPageOpenedAt = 0;
-    let wishlistMayExist = false;
 
     // ---- Live booking progress (shown at the top of the console in the UI) ----
     // One entry per pilgrim row: status = 'pending' | 'booking' | 'booked'.
@@ -304,6 +260,27 @@ function createBot(botId) {
         logSummary();
     };
     let slotApiDiagnostics = [];
+    let cartCalls = [];          // this session's cart / wishlist API calls: { path, status, body } (what the site really answered)
+    // The site's firewall can answer the wishlist request (getCartDetails) with HTTP 403 "Access Denied" when this
+    // session / IP made many requests. While blocked, reloading does not help (and prolongs the block). What works is
+    // what a first start does: a quiet pause, then a brand-new browser and a fresh login.
+    const CART_BLOCK_WAITS_MS = [30000, 60000, 120000]; // pause before fresh start 1, 2, 3
+    let cartBlockedStreak = 0;
+    function cartBlockedRestart(why) {
+        if (cartBlockedStreak >= CART_BLOCK_WAITS_MS.length) { cartBlockedStreak = 0; return null; }
+        const wait = CART_BLOCK_WAITS_MS[cartBlockedStreak++];
+        console.log(`🚫 ${why} The site is blocking this session for now and reloading does not help. Closing this browser and starting again like a first start after ${wait / 1000}s (${cartBlockedStreak}/${CART_BLOCK_WAITS_MS.length}).`);
+        const e = new Error(`The site refused the wishlist request. Restarting like a first start after ${wait / 1000}s.`);
+        e.coolDownMs = wait;
+        e.restartBrowser = true;
+        return e;
+    }
+    let wishlistExpected = false; // an Add to Wishlist was accepted and the item has not been booked/cleared yet
+    let wishlistExpectTries = 0;
+    const FRESH_START_TRIES = 3;       // how many fresh starts (after a pause) are tried when the expected item is not shown
+    const FRESH_START_WAIT_MS = 20000; // the pause before such a fresh start
+    let wishlistAddOk = 0;       // number of accepted "Add to Wishlist" calls in this bot's life
+    let wishlistTouched = false; // "Add to Wishlist" succeeded earlier: after a restart the wishlist is checked MORE patiently
 
     // Set these as environment variables, or replace the placeholders below.
     //   Windows (cmd):        set SABARI_USER=xxxx && set SABARI_PASS=xxxx && node uthai.js
@@ -400,10 +377,14 @@ function createBot(botId) {
     // judged empty. If WISHLIST_DOUBLE_CHECK is true, the page is reloaded ONCE and checked again
     // before trusting "empty" (costs a few seconds per round; set to false to skip it).
     const WISHLIST_WAIT_MS = 3000;
+    const WISHLIST_RELOADS = 2;          // the page is reloaded and checked again this many times before the wishlist is called empty
     const WISHLIST_DOUBLE_CHECK = false; // fresh browser every attempt, so no extra reload is needed
 
     // How many times to click "Add to Wishlist" if the Proceed popup does not appear.
     const ADD_TO_WISHLIST_ATTEMPTS = 3;
+    // The site books at most 5 pilgrims at a time ("Others (Upto 5 Pilgrims)"). With more pilgrims than that, each round
+    // books up to 5 (or fewer if the slot has fewer seats) and the next round takes the next ones.
+    const MAX_PILGRIMS_PER_BOOKING = 5;
 
     // --- Booking success check ---
     // A round counts as BOOKED ONLY when the "Booking Confirmation" popup appears after the final
@@ -450,35 +431,37 @@ function createBot(botId) {
             // Keep the path for failures and for wishlist calls, so the log shows exactly what failed.
             if (status === 'failed' || status >= 400 || /wish|cart/i.test(u.pathname)) where = u.hostname + u.pathname;
         } catch (e) { /* keep host only */ }
+        if (/addToWishlist/i.test(url) && String(status).startsWith('2')) { wishlistTouched = true; wishlistAddOk++; wishlistExpected = true; wishlistExpectTries = 0; } // an item may now sit in the wishlist
         slotApiDiagnostics.push(`${method} ${where} ${status}`);
         if (slotApiDiagnostics.length > 30) slotApiDiagnostics.shift();
     };
-    /** Remembers every wishlist/cart request and what the site answered (used to check the wishlist against the SITE). */
-    function noteCartCall(response, pageUrl) {
-        let pathname = '';
-        try { pathname = new URL(response.url()).pathname; } catch (e) { return; }
-        if (!/cart|wish/i.test(pathname)) return;
-        const entry = { at: Date.now(), path: pathname, status: response.status(), body: '', serverItems: null, onDarshan: /darshan/i.test(pageUrl) };
-        entry.ready = response.text().then((text) => {
-            entry.body = String(text).replace(/\s+/g, ' ').slice(0, 240);
-            if (/getCartDetails/i.test(pathname)) entry.serverItems = countServerItems(text);
-        }).catch(() => {});
-        cartCalls.push(entry);
-        if (cartCalls.length > 10) cartCalls.shift();
-        if (/getCartDetails/i.test(pathname)) lastCart = entry;
-    }
-
     function diagOn(page) {
         if (diagListeners) return;
         const onResponse = (response) => {
             const request = response.request();
             if (request.resourceType() !== 'xhr' && request.resourceType() !== 'fetch') return;
             apiNote(request.method(), response.url(), response.status());
-            noteCartCall(response, page.url());
+            if (/tofcart|wishlist|cart/i.test(response.url())) {
+                let path = response.url();
+                try { path = new URL(response.url()).pathname; } catch (e) { /* keep */ }
+                const entry = { path, status: response.status(), body: '' };
+                cartCalls.push(entry);
+                if (cartCalls.length > 8) cartCalls.shift();
+                response.text().then((t) => {
+                    try { const j = JSON.parse(t); if (j && typeof j.cartId === 'number') entry.cartId = j.cartId; } catch (e) { /* not JSON (e.g. an HTML 403 page) */ }
+                    entry.body = t.replace(/\s+/g, ' ').slice(0, 300);
+                }).catch(() => {});
+            }
         };
         const onFailed = (request) => {
             if (request.resourceType() !== 'xhr' && request.resourceType() !== 'fetch') return;
             apiNote(request.method(), request.url(), 'failed');
+            if (/tofcart|wishlist|cart/i.test(request.url())) {
+                let path = request.url();
+                try { path = new URL(request.url()).pathname; } catch (e) { /* keep */ }
+                cartCalls.push({ path, status: 'failed', body: '' });
+                if (cartCalls.length > 8) cartCalls.shift();
+            }
         };
         page.on('response', onResponse);
         page.on('requestfailed', onFailed);
@@ -497,6 +480,8 @@ function createBot(botId) {
      * fresh login) inside the shared Chromium.
      */
     async function openSession() {
+        cartCalls = []; // a new browser session: only its own cart/wishlist answers count
+        diagListeners = null; // the old page is gone: the new page needs its OWN request listeners
         // Browser choice:
         //  * "Use my installed Google Chrome" ticked -> your real Chrome (same as the original test.js).
         //  * otherwise Playwright's own Chromium.
@@ -529,10 +514,6 @@ function createBot(botId) {
                 },
             };
             liveSessions.add(liveSession);
-            currentLive = liveSession;
-            slotApiDiagnostics = []; // "recent requests" in the log must be THIS session's, not the previous one's
-            lastCart = null;
-            cartCalls = [];
         } catch (e) {
             if (liveSession) liveSessions.delete(liveSession);
             if (context) await context.close().catch(() => {}); // never leave a session open if setup fails
@@ -566,6 +547,8 @@ function createBot(botId) {
         const MAX_EDITS_PER_PILGRIM = 3;
         const editCounts = new Map();
         let forceCooldown = false;
+        let needBrowserRecycle = false; // set by an error that wants a brand-new Chromium (the site is blocking)
+        let nextWaitMs = 0; // set by an error that wants a longer pause before the next fresh start
         let pendingStreak = 0;              // the "pending booking / quota" message in a row
         const PENDING_STREAK_MAX = 3;       // after this many in a row: restart from login instead of retrying here // true when only skipped pilgrims are left (wait before trying them again)
         const syncSkipped = () => {
@@ -634,7 +617,6 @@ function createBot(botId) {
                         failures = 0;
                         pendingStreak = 0;
                         forceCooldown = false;
-                        wishlistMayExist = false;
                         setStatus(bookedRows, 'booked', { bookedAt: new Date().toISOString(), date: lastDate, slot: lastSlot, txnId: lastTransactionId });
                         setStep(remaining.length ? `Booked ${bookedRows.length}. Waiting to book the remaining ${remaining.length}` : 'All pilgrims booked');
                         console.log(`✅ Booked row(s): ${bookedRows.join(', ')}. Remaining: ${remaining.length ? remaining.join(', ') : 'none'}`);
@@ -675,20 +657,25 @@ function createBot(botId) {
                         // skip THESE pilgrims for now, carry on with the others, retry the skipped ones last.
                         // The skipped pilgrims are blocked AGAIN: change their pilgrim details (Photo ID),
                         // then restart from login and book them.
-                        if (err && err.skipUser && retryingSkipped) {
-                            const toEdit = skippedGroup.filter((r) => remaining.includes(r) && (editCounts.get(r) || 0) < MAX_EDITS_PER_PILGRIM);
+                        if (err && err.skipUser) {
+                            // Edit RIGHT AWAY on the first "previous booking" message (no skipping first): only the pilgrims
+                            // the site blocked in this attempt are edited, then booking restarts for them + everyone left.
+                            const blockedNow = (err.rows && err.rows.length) ? err.rows : pending.slice(0, 1);
+                            const toEdit = blockedNow.filter((r) => remaining.includes(r) && (editCounts.get(r) || 0) < MAX_EDITS_PER_PILGRIM);
                             if (toEdit.length > 0) {
                                 console.log(`\n🛠 The skipped pilgrim(s) are still blocked. Changing the pilgrim details (Photo ID -> new Voter ID) of rows: ${toEdit.map((r) => `${r} (edit ${(editCounts.get(r) || 0) + 1}/${MAX_EDITS_PER_PILGRIM})`).join(', ')}`);
                                 setStep(`Changing pilgrim details (Photo ID) of row(s) ${toEdit.join(', ')}`);
                                 try {
                                     const res = await changePilgrimDetails(page, toEdit);
                                     res.edited.forEach((r) => editCounts.set(r, (editCounts.get(r) || 0) + 1));
+                                    res.failed.forEach((r) => editCounts.set(r, (editCounts.get(r) || 0) + 1)); // a failed edit also uses up one of the tries
                                     if (res.removed.length) {
                                         remaining = remaining.filter((r) => !res.removed.includes(r));
                                         setStatus(res.removed, 'removed', { note: 'No Edit button on the Pilgrim List (already booked). Removed from this booking.', slot: '', date: '' });
                                         console.log(`🗑 Removed from the booking list: rows ${res.removed.join(', ')}`);
                                     }
-                                    console.log(`🛠 Details changed for rows: ${res.edited.length ? res.edited.join(', ') : 'none'}${res.failed.length ? `   |   could not change rows: ${res.failed.join(', ')}` : ''}`);
+                                    console.log(`🛠 Details changed for rows: ${res.edited.length ? res.edited.join(', ') : 'none'}${res.failed.length ? `   |   could not change rows: ${res.failed.map((r) => `${r} [${(res.reasons && res.reasons[r]) || 'unknown'}]`).join('; ')}` : ''}`);
+                                    if (res.failed.length) noteSiteMessage('edit-failed', Object.values(res.reasons || {}).join(' ; ').slice(0, 300), res.failed, 'Edit failed');
                                 } catch (editErr) {
                                     if (STOPPED) break;
                                     console.log(`⚠️ Changing the pilgrim details stopped: ${editErr.message.split('\n')[0]}`);
@@ -699,6 +686,7 @@ function createBot(botId) {
                                 syncSkipped();
                                 setStatus(remaining, 'pending', { slot: '', date: '' });
                                 logSummary();
+                                forceCooldown = false; // no waiting: book straight away with the updated details
                                 setStep('Pilgrim details changed. Restarting from login to book them');
                                 console.log('🔁 Closing the browser and restarting from LOGIN to book these pilgrim(s)...');
                                 break;
@@ -727,6 +715,8 @@ function createBot(botId) {
                         }
 
                         failures++;
+                        nextWaitMs = (err && err.coolDownMs) || 0;
+                        if (err && err.restartBrowser) needBrowserRecycle = true;
                         // Pilgrims that were "in progress" in this round go back to waiting.
                         setStatus(remaining, 'pending', { slot: '', date: '' });
                         if (err && err.skipUser) setStep(`Round ${round}: previous booking not availed. Restarting from login`);
@@ -741,7 +731,7 @@ function createBot(botId) {
                         // already on #/darshan does not reload it, so the old, half-filled form
                         // (Select Route invalid) was reused.
                         if (failures <= MAX_RETRIES) {
-                            console.log(`🔁 Retry ${failures}/${MAX_RETRIES} in ${RETRY_DELAY_MS / 1000}s: closing the browser, clearing the session, restarting from LOGIN...`);
+                            console.log(`🔁 Retry ${failures}/${MAX_RETRIES} in ${Math.max(RETRY_DELAY_MS, nextWaitMs) / 1000}s: closing the browser, clearing the session, restarting from LOGIN...`);
                         }
                         break;
                     }
@@ -758,13 +748,20 @@ function createBot(botId) {
                 }
             } finally {
                 activeContext = null;
-                currentLive = null;
                 if (liveSessionRef) liveSessions.delete(liveSessionRef);
                 if (context) await context.close().catch(() => {}); // closes this session only (cookies/login gone)
                 if (releaseSlot) releaseSlot();                      // give the slot (and its memory) to a waiting bot
             }
 
             if (STOPPED || remaining.length === 0) break;
+
+            if (needBrowserRecycle) {
+                needBrowserRecycle = false;
+                const closed = await recycleSharedBrowserIfIdle();
+                console.log(closed
+                    ? '♻️ The browser program was closed completely. The next session starts a brand-new one (like pressing Start again).'
+                    : 'ℹ️ Other bots are using the shared browser, so only this bot\'s session was closed. It starts a brand-new session after the pause.');
+            }
 
             if (failures > MAX_RETRIES || forceCooldown) {
                 console.log(forceCooldown
@@ -774,8 +771,9 @@ function createBot(botId) {
                 failures = 0;
                 forceCooldown = false;
             } else {
-                await sleep(RETRY_DELAY_MS);
+                await sleep(Math.max(RETRY_DELAY_MS, nextWaitMs));
             }
+            nextWaitMs = 0;
         }
 
         if (STOPPED) {
@@ -812,7 +810,9 @@ function createBot(botId) {
             await page.waitForSelector(ROUTE_SELECTOR, { state: 'visible', timeout: ACTION_TIMEOUT_MS });
             const cart = await cartAnswer;
             if (cart && cart.status() >= 400) {
-                throw new Error(`The site refused to show the wishlist (HTTP ${cart.status()}), so it cannot be checked or cleared from this session. Restarting from login.`);
+                const be = cartBlockedRestart(`The site refused to show the wishlist (HTTP ${cart.status()}).`);
+                if (be) throw be;
+                console.log('⚠️ The site still refuses the wishlist request after several fresh starts. Continuing.');
             }
             wl = await quickWishlistCheck(page, remaining, cart ? 4000 : WISHLIST_WAIT_MS);
             if (wl && wl.resumed) return wl.resumed;
@@ -836,19 +836,22 @@ function createBot(botId) {
 
         // Route + slot. The slot's availability decides how many pilgrims we can book now.
         setStep(`Round ${progress.round}: selecting route and time slot`);
-        const slot = await selectRouteAndSlot(page, remaining.length);
+        const slot = await selectRouteAndSlot(page, Math.min(remaining.length, MAX_PILGRIMS_PER_BOOKING));
         if (!slot.ok) {
             throw new Error('Failed to select a slot after route selection.');
         }
 
-        const countThisRound = Math.min(slot.availability, remaining.length);
+        const countThisRound = Math.min(slot.availability, remaining.length, MAX_PILGRIMS_PER_BOOKING);
         const rowsThisRound = remaining.slice(0, countThisRound);
         lastSlot = slot.time || '';
         setStatus(rowsThisRound, 'booking', { slot: lastSlot, date: lastDate });
         setStep(`Round ${progress.round}: booking ${rowsThisRound.length} pilgrim(s) in slot ${lastSlot || '?'}`);
 
         if (countThisRound < remaining.length) {
-            console.log(`ℹ️ Only ${slot.availability} seat(s) available but ${remaining.length} pilgrim(s) remain. Booking ${countThisRound} now, the rest in the next round.`);
+            const why = slot.availability < Math.min(remaining.length, MAX_PILGRIMS_PER_BOOKING)
+                ? `only ${slot.availability} seat(s) available`
+                : `at most ${MAX_PILGRIMS_PER_BOOKING} pilgrims can be booked at a time (${slot.availability} seat(s) available)`;
+            console.log(`ℹ️ ${remaining.length} pilgrim(s) remain, but ${why}. Booking ${countThisRound} now (rows ${rowsThisRound.join(', ')}), the next ones in the next round.`);
         } else {
             console.log(`ℹ️ Enough seats (${slot.availability}) for all ${remaining.length} remaining pilgrim(s).`);
         }
@@ -913,8 +916,7 @@ function createBot(botId) {
      * then clear the wishlist if it has an item. Runs at the start of EVERY round.
      */
     async function loginAndOpenBookingPage(page, remaining) {
-        bookingPageOpenedAt = Date.now();
-        await page.goto(`${SITE}/#/darshan`);
+        await page.goto('https://sabarimalaonline.org/#/darshan');
 
         let needLogin = false;
         try {
@@ -976,90 +978,6 @@ function createBot(botId) {
         ) || null;
     }
 
-    // ---- The wishlist box (real markup) ----
-    // #wishlist-box > ... > .item_content  (ONE PER ITEM, several can be there at once)
-    //     .sub-item-bg  <span id="slotMsg" class="red-clr">Slot Unavailable</span>   (only when the slot is not available)
-    //     ul.wishlist-list > li > <b>Date</b> + .entry   (Date, Time, No. of Pilgrims, ...)
-    // then ONE "Clear Wishlist" button (id="regi_continue") and ONE "Proceed" button for the whole wishlist.
-    // The page can contain a hidden copy of the box, so only VISIBLE elements count. "Item present" = the
-    // Clear Wishlist button is visible OR an item with its detail list is visible (two independent signals).
-    const WL_CLEAR_VISIBLE = '#wishlist-box button:visible:has-text("Clear Wishlist")';
-    const WL_CLEAR_ANY = '#wishlist-box button:has-text("Clear Wishlist")';
-    const WL_ITEM_VISIBLE = '#wishlist-box .item_content:has(.wishlist-list li):visible';
-
-    async function wishlistPresent(page) {
-        if (await page.locator(WL_CLEAR_VISIBLE).first().isVisible().catch(() => false)) return true;
-        return (await page.locator(WL_ITEM_VISIBLE).count().catch(() => 0)) > 0;
-    }
-
-    /** Waits up to ms for an item to show up in the wishlist box (ms = 0: look once, right now). */
-    async function waitForWishlist(page, ms) {
-        const end = Date.now() + ms;
-        for (;;) {
-            if (await wishlistPresent(page)) return true;
-            if (Date.now() >= end) return false;
-            await wait(200);
-        }
-    }
-
-    /** Every item in the wishlist: [{ date, time, pilgrims, slotMsg }]. [] when the item list cannot be read. */
-    async function readWishlistItems(page) {
-        return page.locator('#wishlist-box:visible').first().evaluate((box) => {
-            const clean = (t) => String(t == null ? '' : t).replace(/\s+/g, ' ').trim();
-            return [...box.querySelectorAll('.item_content')].map((item) => {
-                const d = {};
-                item.querySelectorAll('.wishlist-list li').forEach((li) => {
-                    const label = (li.querySelector('b') || {}).innerText;
-                    const value = (li.querySelector('.entry') || {}).innerText;
-                    if (label) d[clean(label)] = clean(value);
-                });
-                const msg = item.querySelector('#slotMsg');
-                return { date: d['Date'] || '', time: d['Time'] || '', pilgrims: parseInt(d['No. of Pilgrims'], 10), slotMsg: clean(msg ? msg.innerText : '') };
-            }).filter((it) => it.date || it.time);
-        }, undefined, { timeout: 2500 }).catch(() => []);
-    }
-    const itemText = (it) => `${it.date || '?'} ${it.time || '?'}, ${Number.isNaN(it.pilgrims) ? '?' : it.pilgrims} pilgrim(s), ${it.slotMsg ? `"${it.slotMsg}"` : 'slot available'}`;
-
-    /** While the page shows its loading overlay (.loader with a .shade layer) clicks do not reach the buttons. */
-    async function waitForLoaderGone(page, ms) {
-        const end = Date.now() + ms;
-        for (;;) {
-            if ((await page.locator('.loader:visible').count().catch(() => 0)) === 0) return true;
-            if (Date.now() >= end) return false;
-            await wait(150);
-        }
-    }
-
-    /** What sits on top of a button that could not be clicked (printed in the log, plus a screenshot). */
-    async function describeClickBlock(page, locator, what) {
-        try {
-            const info = await locator.evaluate((el) => {
-                const r = el.getBoundingClientRect();
-                const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
-                const top = document.elementFromPoint(cx, cy);
-                const name = (n) => (n ? `${n.tagName.toLowerCase()}${n.id ? '#' + n.id : ''}${typeof n.className === 'string' && n.className.trim() ? '.' + n.className.trim().split(/\s+/).join('.') : ''} "${String(n.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 30)}"` : 'nothing');
-                return { rect: [r.left, r.top, r.width, r.height].map(Math.round).join(','), top: name(top), free: top === el || el.contains(top),
-                         loader: [...document.querySelectorAll('.loader')].some((l) => l.offsetWidth || l.offsetHeight) };
-            }, undefined, { timeout: 2000 });
-            console.log(`   [click diagnostics "${what}"] button at x,y,w,h = ${info.rect} | on top at its centre: ${info.free ? 'the button itself' : info.top} | loading overlay showing: ${info.loader}`);
-            const shot = await saveDebugShot(page, 'clickblock');
-            if (shot) console.log(`   [click diagnostics "${what}"] screenshot saved: ${shot}`);
-        } catch (e) {
-            console.log(`   [click diagnostics "${what}"] could not collect: ${e.message.split('\n')[0]}`);
-        }
-    }
-
-    /** A normal click; if something covers the button, click it directly inside the page instead. */
-    async function clickWithFallback(page, locator, what) {
-        try {
-            await locator.click({ timeout: 3000 });
-        } catch (e) {
-            console.log(`⚠️ A normal click on "${what}" did not work (${e.message.split('\n')[0]}). Clicking it directly in the page.`);
-            await describeClickBlock(page, locator, what);
-            await locator.evaluate((el) => el.click(), undefined, { timeout: 3000 });
-        }
-    }
-
     async function resumeFromWishlistIfSlotAvailable(page, remaining) {
         if (resumeFailedBefore) {
             console.log('ℹ️ The previous attempt to continue from the wishlist failed, so the wishlist will be cleared this time.');
@@ -1068,22 +986,28 @@ function createBot(botId) {
         }
 
         await page.waitForTimeout(SLOT_MSG_SETTLE_MS);
-        const box = page.locator('#wishlist-box:visible').first();
-        const items = await readWishlistItems(page);
+        const box = page.locator('#wishlist-box').first();
+        const slotMsg = await box.locator('#slotMsg').first().innerText({ timeout: 1500 })
+            .then((t) => t.replace(/\s+/g, ' ').trim()).catch(() => '');
+        const details = await box.evaluate((el) => {
+            const out = {};
+            el.querySelectorAll('.wishlist-list li').forEach((li) => {
+                const label = (li.querySelector('b') || {}).innerText;
+                const value = (li.querySelector('.entry') || {}).innerText;
+                if (label) out[label.trim()] = (value || '').replace(/\s+/g, ' ').trim();
+            });
+            return out;
+        }).catch(() => ({}));
 
-        if (items.length === 0) {
-            console.log('Wishlist has an item but its details could not be read. Clearing the wishlist.');
-            return null; // caller clears it
-        }
-        // The wishlist has ONE Proceed button for everything in it, so more than one item cannot be continued safely.
-        if (items.length > 1) {
-            console.log(`Wishlist holds ${items.length} items: ${items.map((it, i) => `(${i + 1}) ${itemText(it)}`).join(' | ')}`);
-            console.log('The bot can only continue a wishlist with ONE item. Clearing the whole wishlist.');
-            return null; // caller clears it
-        }
-
-        const { date: wlDate, time: wlTime, pilgrims: wlPilgrims, slotMsg } = items[0];
+        const wlDate = details['Date'] || '';
+        const wlTime = details['Time'] || '';
+        const wlPilgrims = parseInt(details['No. of Pilgrims'], 10);
         console.log(`Wishlist has an item: date ${wlDate || '?'}, time ${wlTime || '?'}, pilgrims ${Number.isNaN(wlPilgrims) ? '?' : wlPilgrims}. Slot message: "${slotMsg || '(none)'}"`);
+        if (slotMsg) {
+            console.log(`❌ WISHLIST ERROR: "${slotMsg}"  (wishlist item: date ${wlDate || '?'}, time ${wlTime || '?'}, pilgrims ${Number.isNaN(wlPilgrims) ? '?' : wlPilgrims})`);
+            setStep(`Wishlist says: "${slotMsg}"`);
+            noteSiteMessage('wishlist', slotMsg, remaining, 'Wishlist item cannot be used');
+        }
 
         // 1) The wishlist date must be one of the dates set in the bot (the time slot is NOT compared).
         const matchedDate = matchWishlistDate(wlDate);
@@ -1100,7 +1024,7 @@ function createBot(botId) {
         }
 
         console.log('✅ Slot is available for the wishlist item. Clicking "Proceed" in the wishlist.');
-        const count = Number.isNaN(wlPilgrims) || wlPilgrims < 1 ? remaining.length : Math.min(wlPilgrims, remaining.length);
+        const count = Number.isNaN(wlPilgrims) || wlPilgrims < 1 ? Math.min(remaining.length, MAX_PILGRIMS_PER_BOOKING) : Math.min(wlPilgrims, remaining.length, MAX_PILGRIMS_PER_BOOKING);
         const rows = remaining.slice(0, count);
         lastDate = `${matchedDate.label} ${matchedDate.year}`; lastSlot = wlTime;
         setStatus(rows, 'booking', { slot: lastSlot, date: lastDate });
@@ -1108,8 +1032,37 @@ function createBot(botId) {
 
         try {
             const wishlistProceed = box.locator('button:has-text("Proceed")').first();
-            await wishlistProceed.waitFor({ state: 'visible', timeout: ACTION_TIMEOUT_MS });
-            await checkoutFromProceed(page, wishlistProceed);
+            const TRIES = 3;
+            for (let n = 1; n <= TRIES; n++) {
+                if (STOPPED) throw new Error('Stopped');
+                if (n > 1) {
+                    console.log(`🔄 Reloading the page and looking for the wishlist Proceed button again (${n}/${TRIES})...`);
+                    await reloadAndReport(page).catch((e) => console.log(`⚠️ Reload problem: ${e.message.split('\n')[0]}`));
+                    await page.waitForSelector('#wishlist-box', { state: 'attached', timeout: 15000 }).catch(() => {});
+                    await page.waitForLoadState('networkidle', { timeout: 6000 }).catch(() => {});
+                }
+                try {
+                    await wishlistProceed.waitFor({ state: 'visible', timeout: n === 1 ? ACTION_TIMEOUT_MS : 15000 });
+                    // The slot message can arrive a moment late: look once more right before clicking.
+                    await page.waitForTimeout(800);
+                    const lateMsg = await box.locator('#slotMsg').first().innerText({ timeout: 1000 })
+                        .then((t) => t.replace(/\s+/g, ' ').trim()).catch(() => '');
+                    if (lateMsg) {
+                        console.log(`❌ WISHLIST ERROR (appeared before Proceed): "${lateMsg}". Not clicking Proceed; clearing the wishlist.`);
+                        setStep(`Wishlist says: "${lateMsg}"`);
+                        noteSiteMessage('wishlist', lateMsg, rows, 'Wishlist item cannot be used');
+                        setStatus(rows, 'pending', { slot: '', date: '' });
+                        return null; // caller clears it
+                    }
+                    await clickFirstProceed(page, wishlistProceed);
+                    break;
+                } catch (e) {
+                    if (e && (e.restartFromDate || e.skipUser)) throw e; // a known site message
+                    if (n === TRIES) throw e;
+                    console.log(`⚠️ Wishlist Proceed not usable (${e.message.split('\n')[0]}).`);
+                }
+            }
+            await checkoutFromProceed(page, null, true);
         } catch (err) {
             resumeFailedBefore = true; // next round: clear the wishlist and book normally
             err.fromResume = true;
@@ -1118,86 +1071,54 @@ function createBot(botId) {
         return rows;
     }
 
-    /**
-     * Asks the SITE (not the screen) whether the wishlist is empty: reloads the booking page and waits for the
-     * site's own answer. The screen alone can lie: after "Yes" the page may drop the item at once while the
-     * site refused the request and still holds it, and a manual check later shows the item again.
-     */
-    async function wishlistEmptyOnSite(page) {
-        const since = Date.now();
-        await page.reload();
-        await page.waitForSelector(ROUTE_SELECTOR, { state: 'visible', timeout: ACTION_TIMEOUT_MS });
-        const answered = await waitForCartAnswer(since, WISHLIST_ANSWER_WAIT_MS);
-        const siteCount = answered && lastCart.serverItems != null ? lastCart.serverItems : null;
-        const onScreen = await waitForWishlist(page, answered ? WISHLIST_AFTER_ANSWER_MS : WISHLIST_NO_ANSWER_SECOND_MS);
-        console.log(`Check against the site after clearing: the site lists ${siteCount == null ? 'an unreadable answer' : `${siteCount} item(s)`}, the page shows ${onScreen ? 'an item' : 'no item'}.`);
-        return !onScreen && !(siteCount > 0);
-    }
-
-    /** Second way to empty the wishlist: the little delete icon of each item (then "Yes" if it asks). */
-    async function deleteWishlistItemsOneByOne(page) {
-        for (let n = 1; n <= 8; n++) {
-            const icon = page.locator('#wishlist-box:visible .item_content .del-wish').first();
-            if ((await icon.count()) === 0) return;
-            const since = Date.now();
-            await icon.evaluate((el) => el.click(), undefined, { timeout: 3000 }); // the icon span has no text and may have no size
-            console.log(`Clicked the delete icon of wishlist item ${n}.`);
-            const yes = page.locator('button.btn-addto-pop:visible:has-text("Yes")').first();
-            if (await yes.waitFor({ state: 'visible', timeout: 2500 }).then(() => true).catch(() => false)) await clickWithFallback(page, yes, 'Yes');
-            const call = await waitForCartCall(since, /getCartDetails|addToWishlist/i, 5000);
-            console.log(call ? `The site answered the delete request: ${call.path} HTTP ${call.status}${call.body ? ` "${call.body.slice(0, 100)}"` : ''}.` : 'ℹ️ No delete request was seen from the page.');
-            await waitForLoaderGone(page, 3000);
-            await wait(400);
-        }
-    }
-
-    /**
-     * Clears the whole wishlist and PROVES it: Clear Wishlist -> "Yes" -> wait for the site's answer ->
-     * reload and ask the site again. If the site still holds the item, the item's delete icon is tried, and if that
-     * fails too the round is restarted with a clear message (never a false "cleared").
-     * Waits for the page's loading overlay first, and clicks directly in the page if something still covers a button.
-     */
-    async function clearWishlistNow(page) {
-        const diagWasOn = !!diagListeners;
-        diagOn(page); // the site's answers are read here, also during the date-waiting loop where they are normally off
+    /** Clicks "Clear Wishlist", confirms with "Yes" and waits until the item is really gone. */
+    async function clearWishlistNow(page, clearBtn) {
+        let step = 'closing any open dialog';
         try {
             // An open date picker (or any dialog) puts an overlay over the page that swallows clicks.
             await page.keyboard.press('Escape').catch(() => {});
             await page.locator('.cdk-overlay-backdrop').first().waitFor({ state: 'detached', timeout: 2000 }).catch(() => {});
-            if (!(await waitForLoaderGone(page, 4000))) console.log('ℹ️ The page loading overlay is still showing. Clicking anyway.');
-
-            const visibleBtn = page.locator(WL_CLEAR_VISIBLE).first();
-            const clearBtn = (await visibleBtn.count()) > 0 ? visibleBtn : page.locator(WL_CLEAR_ANY).first();
-            if ((await clearBtn.count()) === 0) {
-                await describeWishlist(page, 'no Clear Wishlist button');
-                throw new Error('The wishlist shows an item but there is no "Clear Wishlist" button on the page.');
-            }
-            const clickedAt = Date.now();
-            await clickWithFallback(page, clearBtn, 'Clear Wishlist');
-            console.log('Clicked "Clear Wishlist".');
 
             // Confirmation popup: "Are you sure you want to clear the Wishlist?" -> Yes
-            const yesBtn = page.locator('button.btn-addto-pop:visible:has-text("Yes")').first();
-            await yesBtn.waitFor({ state: 'visible', timeout: ACTION_TIMEOUT_MS });
-            await clickWithFallback(page, yesBtn, 'Yes');
-
-            // Let the site's request finish BEFORE looking again (reloading now would cancel it).
-            const call = await waitForCartCall(clickedAt, /getCartDetails|addToWishlist/i, 6000);
-            console.log(call ? `The site answered the clear request: ${call.path} HTTP ${call.status}${call.body ? ` "${call.body.slice(0, 100)}"` : ''}.` : 'ℹ️ No clear request was seen from the page.');
-            await waitForLoaderGone(page, 3000);
-
-            if (!(await wishlistEmptyOnSite(page))) {
-                console.log('⚠️ The wishlist is NOT empty on the site after "Clear Wishlist". Trying the delete icon of each item...');
-                await deleteWishlistItemsOneByOne(page);
-                if (!(await wishlistEmptyOnSite(page))) {
-                    await describeWishlist(page, 'site still holds the wishlist');
-                    throw new Error(`The site did not clear the wishlist (Clear Wishlist and the delete icon both failed; last wishlist requests: ${cartCalls.slice(-4).map((c) => `${c.path} ${c.status}`).join(', ') || 'none seen'}).`);
+            const yesBtn = page.locator('button.btn-addto-pop:has-text("Yes")').first();
+            let confirmed = false;
+            for (let attempt = 1; attempt <= 2 && !confirmed; attempt++) {
+                step = 'clicking "Clear Wishlist"';
+                try { await clearBtn.click({ timeout: 4000 }); } catch (e) { await clearBtn.evaluate((el) => el.click()); }
+                console.log(`Clicked "Clear Wishlist"${attempt > 1 ? ` (try ${attempt})` : ''}.`);
+                step = 'waiting for the "Yes" confirmation popup';
+                const shown = await yesBtn.waitFor({ state: 'visible', timeout: 6000 }).then(() => true).catch(() => false);
+                if (!shown) {
+                    const msg = await visibleSiteMessage(page);
+                    console.log(`⚠️ The "Yes" confirmation did not appear.${msg ? ` Page says: ${msg}` : ''}`);
+                    continue;
                 }
+                step = 'clicking "Yes"';
+                try { await yesBtn.click({ timeout: 4000 }); } catch (e) { await yesBtn.evaluate((el) => el.click()); }
+                confirmed = true;
             }
-            console.log('✅ Wishlist cleared (confirmed by the site).');
-            wishlistMayExist = false;
-        } finally {
-            if (!diagWasOn) diagOff();
+            if (!confirmed) throw new Error('the "Yes" confirmation popup never appeared');
+
+            // The item must really be gone (several signals, not only the button).
+            step = 'waiting for the wishlist to disappear';
+            let gone = false;
+            for (let i = 0; i < 25 && !gone; i++) {
+                if (!(await wishlistShowsItem(page))) gone = true; else await page.waitForTimeout(400);
+            }
+            if (!gone) {
+                console.log('⚠️ The wishlist box still shows the item. Reloading the page to check...');
+                cartCalls = [];
+                await reloadAndReport(page).catch(() => {});
+                await page.waitForSelector('#wishlist-box', { state: 'attached', timeout: 15000 }).catch(() => {});
+                await page.waitForLoadState('networkidle', { timeout: 6000 }).catch(() => {});
+                await page.waitForTimeout(1500);
+                gone = !(await wishlistShowsItem(page));
+            }
+            if (!gone) throw new Error('the wishlist is still there after pressing Yes');
+            console.log('✅ Wishlist cleared.');
+            wishlistExpected = false;
+        } catch (e) {
+            throw new Error(`Clearing the wishlist failed at step "${step}": ${e.message.split('\n')[0]}`);
         }
     }
 
@@ -1205,17 +1126,30 @@ function createBot(botId) {
      * QUICK wishlist check, used while the bot is already running (date loop, pending-booking message).
      * It only LOOKS at the page: waitMs = 0 means "check right now, wait for nothing".
      *   - no item                                   -> returns null
-     *   - one item, date matches and slot available -> books it (Proceed ...) and returns { resumed: rows }
-     *   - anything else                             -> clears the whole wishlist and returns { cleared: true }
+     *   - item, date matches and slot available     -> books it (Proceed ...) and returns { resumed: rows }
+     *   - item otherwise                            -> clears it and returns { cleared: true }
      */
     async function quickWishlistCheck(page, remaining, waitMs) {
-        if (!(await waitForWishlist(page, waitMs))) return null;
+        const clearBtn = page.locator('#wishlist-box button:has-text("Clear Wishlist")').first();
+        let found = false;
+        if (waitMs > 0) {
+            // Several signals (Clear button, item lines, "My Wishlist" title), not only the Clear button.
+            const end = Date.now() + waitMs;
+            while (Date.now() < end && !found) {
+                if (STOPPED) throw new Error('Stopped');
+                found = await wishlistShowsItem(page);
+                if (!found) await page.waitForTimeout(300);
+            }
+        } else {
+            found = await wishlistShowsItem(page);
+        }
+        if (!found) return null;
 
-        console.log('⚠️ A wishlist item is on the page. Checking it (continue it if the date matches and the slot is available, otherwise clear it).');
+        console.log('⚠️ A wishlist item is on the page. Checking it (continue it if the date matches, otherwise clear it).');
         const resumedRows = await resumeFromWishlistIfSlotAvailable(page, remaining);
         if (resumedRows) return { resumed: resumedRows };
 
-        await clearWishlistNow(page);
+        await clearWishlistNow(page, clearBtn);
         return { cleared: true };
     }
 
@@ -1224,50 +1158,26 @@ function createBot(botId) {
      * clears it and confirms the popup. Does nothing when the wishlist is empty.
      */
     async function describeWishlist(page, when) {
-        const html = await page.locator('#wishlist-box').first().evaluate((el) => el.outerHTML, undefined, { timeout: 1500 })
-            .then((t) => t.replace(/\s+/g, ' ').slice(0, 300))
-            .catch(() => 'no #wishlist-box element on the page');
+        const info = await page.locator('#wishlist-box').first().evaluate((el) => ({
+            text: (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 220),
+            items: el.querySelectorAll('.wishlist-list li').length,
+            tag: !!el.querySelector('.wishlist-tag'),
+            border: el.style.border || '',
+        }), undefined, { timeout: 1500 }).catch(() => null);
         console.log(`   [wishlist diagnostics, ${when}] url=${page.url()}`);
-        console.log(`   [wishlist diagnostics, ${when}] box: ${html}`);
-        const items = await readWishlistItems(page);
-        console.log(`   [wishlist diagnostics, ${when}] items: ${items.length ? items.map((it, i) => `(${i + 1}) ${itemText(it)}`).join(' | ') : 'none read'} | Clear button visible: ${await page.locator(WL_CLEAR_VISIBLE).first().isVisible().catch(() => false)}`);
+        console.log(`   [wishlist diagnostics, ${when}] box: ${info ? `text="${info.text || '(nothing)'}" | item lines=${info.items} | "My Wishlist" title=${info.tag} | border="${info.border}"` : 'no #wishlist-box element on the page'}`);
+        console.log(`   [wishlist diagnostics, ${when}] site cart/wishlist answers: ${cartCalls.length ? cartCalls.slice(-4).map((c) => `${c.path} -> ${c.status} ${c.body ? `"${c.body.slice(0, 160)}"` : ''}`).join(' || ') : 'NONE (the page never asked the site for the wishlist)'}`);
         console.log(`   [wishlist diagnostics, ${when}] recent requests: ${slotApiDiagnostics.slice(-8).join(' | ') || 'none seen'}`);
-        const cartLines = cartCalls.slice(-4).map((c) => `${c.path} HTTP ${c.status}${c.serverItems != null ? ` (${c.serverItems} item(s) listed)` : ''}: ${c.body.slice(0, 120) || '(no text)'}`);
-        console.log(`   [wishlist diagnostics, ${when}] what the site answered: ${cartLines.join(' || ') || 'nothing seen'}`);
     }
 
-    /** Waits until the site has answered the wishlist request of the booking page after `since`. */
-    async function waitForCartAnswer(since, ms) {
-        const answered = () => !!(lastCart && lastCart.at >= since && lastCart.onDarshan);
-        const end = Date.now() + ms;
-        while (!answered() && Date.now() < end) {
-            if (STOPPED) throw new Error('Stopped');
-            await wait(150);
-        }
-        if (!answered()) return false;
-        if (lastCart.ready) await Promise.race([lastCart.ready, wait(1500)]); // the site's answer text (for the item count)
-        return true;
+    /** True when the wishlist box shows an item: the Clear button, the item lines or the "My Wishlist" title. */
+    async function wishlistShowsItem(page) {
+        return page.locator('#wishlist-box').first().evaluate((el) => {
+            const vis = (e) => !!(e && (e.offsetWidth || e.offsetHeight || e.getClientRects().length));
+            const clear = [...el.querySelectorAll('button')].some((b) => /clear wishlist/i.test(b.innerText) && vis(b));
+            return clear || el.querySelectorAll('.wishlist-list li').length > 0 || vis(el.querySelector('.wishlist-tag'));
+        }, undefined, { timeout: 1500 }).catch(() => false);
     }
-
-    /** Waits for a wishlist/cart request (other than the ones passed in `skip`) that started after `since`. */
-    async function waitForCartCall(since, skip, ms) {
-        const find = () => cartCalls.find((c) => c.at >= since && !skip.test(c.path));
-        const end = Date.now() + ms;
-        while (!find() && Date.now() < end) {
-            if (STOPPED) throw new Error('Stopped');
-            await wait(150);
-        }
-        const hit = find();
-        if (hit && hit.ready) await Promise.race([hit.ready, wait(1500)]);
-        return hit || null;
-    }
-
-    // How long to wait for the "Clear Wishlist" button: shorter once the site has really answered the
-    // wishlist request (the page only has to draw it), longer when no answer was seen at all.
-    const WISHLIST_AFTER_ANSWER_MS = 2000;
-    const WISHLIST_NO_ANSWER_FIRST_MS = 2500;   // no answer seen: first look is short, the reload below is the real second look
-    const WISHLIST_NO_ANSWER_SECOND_MS = 4000;
-    const WISHLIST_ANSWER_WAIT_MS = Number(process.env.WISHLIST_ANSWER_WAIT_MS) || 8000;
 
     async function clearWishlistIfPresent(page, beforeClear) {
         console.log('--- CHECKING WISHLIST ---');
@@ -1283,67 +1193,111 @@ function createBot(botId) {
                 throw new Error(`The booking page did not load (no wishlist box). Page title: "${title}". Page text: "${text || 'blank'}". The site may be blocking this browser.`);
             }
 
-            const appears = (ms) => waitForWishlist(page, ms);
-            const refusedCheck = () => {
-                if (lastCart && lastCart.onDarshan && lastCart.status >= 400) {
-                    throw new Error(`The site refused to show the wishlist (HTTP ${lastCart.status}), so it cannot be checked or cleared from this session.`);
-                }
+            // Same selector as the original script (.first() only guards against duplicates).
+            const clearBtn = page.locator('#wishlist-box button:has-text("Clear Wishlist")').first();
+            const appears = async (ms) => {
+                try { await clearBtn.waitFor({ state: 'visible', timeout: ms }); return true; } catch (e) { return false; }
             };
 
-            // 1) Do not judge the wishlist before the SITE has answered its wishlist request. Judging after a
-            //    fixed 3 s made a slow answer look like "Wishlist is empty" even though an item was waiting.
-            let answered = await waitForCartAnswer(bookingPageOpenedAt, WISHLIST_ANSWER_WAIT_MS);
-            refusedCheck();
-            const siteSays = () => (answered && lastCart && lastCart.serverItems != null ? lastCart.serverItems : null);
-            if (answered) console.log(`Wishlist data received from the site (HTTP ${lastCart.status}${siteSays() != null ? `, ${siteSays()} item(s) listed` : ''}).`);
-            else console.log(`ℹ️ The site did not answer the wishlist request within ${WISHLIST_ANSWER_WAIT_MS / 1000}s. The wishlist is looked at again after a page reload.`);
-            let found = await appears(answered ? WISHLIST_AFTER_ANSWER_MS : WISHLIST_NO_ANSWER_FIRST_MS);
+            // After a restart that follows "Add to Wishlist", the item may take a few seconds to load: be patient.
+            const patient = wishlistTouched;
+            if (patient) {
+                console.log('ℹ️ An item was added to the wishlist earlier, so the wishlist is checked patiently (waiting for the page to finish loading).');
+                await page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => {});
+            }
+            const lookMs = patient ? 9000 : WISHLIST_WAIT_MS;
 
-            // 2) Looks empty. If there is any reason to doubt that, look once more after a fresh page load.
-            if (!found) {
-                const itemTextSeen = await page.locator('#wishlist-box .wishlist-list li').first().isVisible().catch(() => false);
-                const doubt = wishlistMayExist ? 'a previous attempt clicked "Add to Wishlist", so an item may be waiting'
-                    : siteSays() > 0 ? `the site's own answer lists ${siteSays()} item(s) but the page shows none`
-                    : itemTextSeen ? 'item details are on the page'
-                    : !answered ? 'the site did not answer the wishlist request in time'
-                    : '';
-                if (doubt || WISHLIST_DOUBLE_CHECK) {
-                    await describeWishlist(page, 'first look');
-                    console.log(`Wishlist looks empty, but ${doubt || 'a double-check is switched on'}. Reloading the page once to double-check...`);
-                    const since = Date.now();
-                    await page.reload();
-                    await page.waitForSelector(ROUTE_SELECTOR, { state: 'visible', timeout: ACTION_TIMEOUT_MS });
-                    answered = await waitForCartAnswer(since, WISHLIST_ANSWER_WAIT_MS);
-                    refusedCheck();
-                    found = await appears(answered ? WISHLIST_AFTER_ANSWER_MS : WISHLIST_NO_ANSWER_SECOND_MS);
-                    if (found) console.log('✅ The double-check found a wishlist item that the first look missed.');
+            // The site's own answer to its cart call is the best evidence: cartId 0 means the wishlist is EMPTY.
+            const latestCart = () => cartCalls[cartCalls.length - 1];
+            const serverSaysEmpty = () => { const c = latestCart(); return !!(c && c.status === 200 && c.cartId === 0); };
+            const serverRefused = () => { const c = latestCart(); return !!(c && (c.status === 'failed' || c.status >= 400)); };
+            const lookFor = async (ms) => {
+                const start = Date.now();
+                while (Date.now() - start < ms) {
+                    if (STOPPED) throw new Error('Stopped');
+                    if (await wishlistShowsItem(page)) return true;
+                    if (serverSaysEmpty() && Date.now() - start > 1200) return false; // the site said "empty": no need to wait longer
+                    if (serverRefused() && Date.now() - start > 1200) return false;  // the site refused: waiting longer will not help
+                    await page.waitForTimeout(400);
                 }
+                return wishlistShowsItem(page);
+            };
+
+            let found = await lookFor(lookMs);
+
+            const handleRefused = () => {
+                const c = latestCart();
+                const be = cartBlockedRestart(`The site refused the wishlist request (${c.path} -> ${c.status}).`);
+                if (be) throw be;
+                console.log(`⚠️ The site still refuses the wishlist request (${c.path} -> ${c.status}) after ${CART_BLOCK_WAITS_MS.length} fresh starts, so it cannot be read. Continuing to date selection.`);
+                wishlistExpected = false;
+            };
+            if (!found && serverRefused()) {
+                await describeWishlist(page, 'refused');
+                handleRefused();
+                return;
+            }
+
+            // The page is Angular: the wishlist box sometimes does not load on the first visit. Reload and look again,
+            // but only when the site has NOT already said "empty", and slowly if it is refusing requests.
+            for (let r = 1; r <= WISHLIST_RELOADS && !found; r++) {
+                if (serverSaysEmpty()) {
+                    console.log('✅ The site itself says the wishlist is empty (getCartDetails answered cartId 0). No reload needed.');
+                    break;
+                }
+                await describeWishlist(page, `look ${r}`);
+                console.log(`Wishlist not shown. Reloading the page and checking again (${r}/${WISHLIST_RELOADS})...`);
+                cartCalls = []; // only the site's answers to THIS reload count
+                await reloadAndReport(page).catch((e) => console.log(`⚠️ Reload problem: ${e.message.split('\n')[0]}`));
+                await page.waitForSelector('#wishlist-box', { state: 'attached', timeout: 15000 }).catch(() => {});
+                await page.waitForLoadState('networkidle', { timeout: 6000 }).catch(() => {});
+                found = await lookFor(Math.max(lookMs, 4000));
+                if (!found && serverRefused()) break; // a refusal after the reload: handled below
+            }
+            wishlistTouched = false;
+            if (found) { wishlistExpected = false; cartBlockedStreak = 0; }
+            if (found && !(await clearBtn.isVisible().catch(() => false))) {
+                console.log('ℹ️ The wishlist shows an item; waiting for its "Clear Wishlist" button...');
+                await appears(5000);
             }
 
             if (!found) {
                 await describeWishlist(page, 'final');
-                // If the site refused / failed the wishlist request, "empty" is NOT trustworthy.
-                const refused = slotApiDiagnostics.slice(-15).filter((l) => /wish/i.test(l) && (/ failed$/.test(l) || / [45]\d\d$/.test(l)));
-                if (refused.length > 0) {
-                    throw new Error(`The site refused the wishlist request (${refused[refused.length - 1]}), so the wishlist could not be checked.`);
-                }
-                if (siteSays() > 0) {
-                    console.log(`⚠️ The site's answer lists ${siteSays()} wishlist item(s) but the page does not show them, even after a reload. Continuing; the wishlist is looked at again on every date check.`);
+
+                if (serverSaysEmpty()) {
+                    cartBlockedStreak = 0;
+                    wishlistExpected = false; // nothing is there (never added, already booked or already cleared)
+                    console.log('Wishlist is empty (confirmed by the site). Continuing to date selection.');
                     return;
                 }
+                if (serverRefused()) {
+                    handleRefused();
+                    return;
+                }
+                if (!latestCart()) {
+                    console.log('⚠️ The page never asked the site for the wishlist in this session, so "empty" is not certain.');
+                }
+                if (wishlistExpected && wishlistExpectTries < FRESH_START_TRIES) {
+                    wishlistExpectTries++;
+                    const e = new Error(`An item was added to the wishlist earlier (the site accepted it), but this browser session does not show it. Starting again like a first start after a ${FRESH_START_WAIT_MS / 1000}s pause (${wishlistExpectTries}/${FRESH_START_TRIES}).`);
+                    e.coolDownMs = FRESH_START_WAIT_MS;
+                    throw e;
+                }
+                if (wishlistExpected) {
+                    console.log(`⚠️ The expected wishlist item was still not shown after ${FRESH_START_TRIES} fresh starts. Treating the wishlist as empty.`);
+                    wishlistExpected = false;
+                }
                 console.log('Wishlist is empty. Continuing.');
-                wishlistMayExist = false;
                 return;
             }
 
-            // An item IS in the wishlist. The hook may decide to book it instead of clearing it
-            // (date matches and its slot is still available), otherwise it is cleared.
+            // An item IS in the wishlist. The hook may decide to book it instead of clearing it.
             if (beforeClear) {
                 const handled = await beforeClear();
                 if (handled) return handled;
             }
 
-            await clearWishlistNow(page);
+            await clearWishlistNow(page, clearBtn);
         } catch (err) {
             if (!err.fromResume) console.log(`⚠️ Wishlist clear failed: ${err.message.split('\n')[0]}`);
             throw err; // restarts the round so we never continue with a stale wishlist
@@ -1723,102 +1677,98 @@ function createBot(botId) {
         return id;
     }
 
-    // The Pilgrim List page contains TWO copies of the table: a phone layout (<mat-table>/<mat-row>, inside
-    // .mobile-table) and a desktop layout (<table>/<tr class="mat-row">, inside .desktop-table). Only one is
-    // visible at a time, the other has display:none. The phone copy comes FIRST in the page, so a plain
-    // 'tr.mat-row, mat-row' selector pointed at the hidden copy: waiting for it timed out ("reading the Pilgrim
-    // List") and, worse, row N was read from the hidden copy, where no Edit button is visible ("already booked").
-    // ":visible" keeps only the copy the page is really showing.
-    const PILGRIM_ROW_SELECTOR = 'tr.mat-row:visible, mat-row:visible';
-    const PILGRIM_LIST_WAIT_MS = Number(process.env.PILGRIM_LIST_WAIT_MS) || 15000; // the list is loaded from the site; it can be slow when busy
-    const PILGRIM_LIST_ATTEMPTS = 3;
+    /** Waits until the page address (hash route) matches, e.g. /editPilgrim. */
+    const waitForRoute = (page, re, ms) => page.waitForFunction(
+        (src) => new RegExp(src, 'i').test(location.href), re.source, { timeout: ms || ACTION_TIMEOUT_MS });
 
-    /** Keeps the debug folder small: this bot's newest 12 pictures only. */
-    async function saveDebugShot(page, tag) {
+    /** Clicks normally; if the element is covered / has no size, clicks it directly inside the page. */
+    async function clickOrForce(locator, ms) {
         try {
-            fs.mkdirSync('debug', { recursive: true });
-            const file = `debug/bot${botId}-${tag}-${Date.now()}.png`;
-            await page.screenshot({ path: file, fullPage: true, timeout: 5000 });
-            const stamp = (f) => Number((/-(\d+)\.png$/.exec(f) || [])[1]) || 0;
-            const mine = fs.readdirSync('debug').filter((f) => f.startsWith(`bot${botId}-`)).sort((a, b) => stamp(a) - stamp(b));
-            mine.slice(0, Math.max(0, mine.length - 12)).forEach((f) => fs.unlink(`debug/${f}`, () => {}));
-            return file;
-        } catch (e) { return ''; }
+            await locator.click({ timeout: ms || 3500 });
+        } catch (e) {
+            await locator.evaluate((el) => el.click());
+        }
     }
 
-    /** What the Pilgrim List page looks like right now (to tell a bot problem from a website problem). */
-    async function describePilgrimList(page) {
+    /** Collects what the page is showing when a step fails: address, visible messages, invalid fields. */
+    async function editFailureDiagnostics(page, row, step) {
         try {
             const info = await page.evaluate(() => {
-                const shown = (el) => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
-                const q = (sel) => [...document.querySelectorAll(sel)];
+                const vis = (el) => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+                const texts = [...document.querySelectorAll('.error-msg, .text-danger, .alert, .mat-error, .invalid-feedback, .feedback_form .content')]
+                    .filter(vis).map((e) => (e.innerText || '').replace(/\s+/g, ' ').trim()).filter((t) => t && t !== '*');
+                const invalid = [...document.querySelectorAll('input.ng-invalid, select.ng-invalid')]
+                    .map((e) => `${e.name || e.id || e.tagName}${e.value ? '' : ' (empty)'}`);
+                const upd = [...document.querySelectorAll('button')].find((b) => /^\s*update\s*$/i.test(b.innerText));
+                const idBox = document.querySelector('input[name="proofIdNum"]');
                 return {
                     url: location.href,
-                    phone: `${q('.mobile-table mat-row').length} rows (${q('.mobile-table mat-row').filter(shown).length} shown)`,
-                    desktop: `${q('.desktop-table tr.mat-row').length} rows (${q('.desktop-table tr.mat-row').filter(shown).length} shown)`,
-                    text: (document.body.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 160),
+                    texts: [...new Set(texts)].slice(0, 6),
+                    invalid,
+                    update: upd ? `disabled=${upd.disabled}` : 'not on this page',
+                    idBox: idBox ? `value="${idBox.value}" pattern="${idBox.getAttribute('pattern') || ''}" maxlength="${idBox.getAttribute('maxlength') || ''}"` : 'not on this page',
                 };
             });
-            console.log(`   [pilgrim list diagnostics] page: ${info.url} | phone table: ${info.phone} | desktop table: ${info.desktop}`);
-            console.log(`   [pilgrim list diagnostics] page text: "${info.text}"`);
-            console.log(`   [pilgrim list diagnostics] recent requests: ${slotApiDiagnostics.slice(-8).join(' | ') || 'none seen'}`);
-            const shot = await saveDebugShot(page, 'pilgrimlist');
-            if (shot) console.log(`   [pilgrim list diagnostics] screenshot saved: ${shot}`);
+            console.log(`   [edit diagnostics row ${row}, step "${step}"] page: ${info.url}`);
+            console.log(`   [edit diagnostics row ${row}] messages on screen: ${info.texts.length ? info.texts.join(' || ') : 'none'}`);
+            console.log(`   [edit diagnostics row ${row}] invalid fields: ${info.invalid.length ? info.invalid.join(', ') : 'none'} | Update button: ${info.update} | Photo ID Number box: ${info.idBox}`);
+            fs.mkdirSync('debug', { recursive: true });
+            const file = `debug/bot${botId}-editfail-row${row}-${Date.now()}.png`;
+            await page.screenshot({ path: file, fullPage: false, timeout: 5000 });
+            pruneDebugFolder(40);
+            console.log(`   [edit diagnostics row ${row}] screenshot saved: ${file}`);
+            return info.texts.join(' || ');
         } catch (e) {
-            console.log(`   [pilgrim list diagnostics] could not collect: ${e.message.split('\n')[0]}`);
+            console.log(`   [edit diagnostics] could not collect: ${e.message.split('\n')[0]}`);
+            return '';
         }
     }
 
-    /**
-     * Opens the account menu and clicks "Pilgrim List" (the page only opens this way, not by address), then waits
-     * for the VISIBLE rows. If the rows do not show up (slow answer from the site), it goes back to the booking page
-     * and opens the list again, up to PILGRIM_LIST_ATTEMPTS times.
-     */
-    async function openPilgrimList(page) {
-        let lastError;
-        for (let attempt = 1; attempt <= PILGRIM_LIST_ATTEMPTS; attempt++) {
-            if (STOPPED) throw new Error('Stopped');
-            try {
-                if (!/pilgrimList/i.test(page.url())) {
-                    const menu = page.locator('span.nav-link.logout-name').first();
-                    await menu.waitFor({ state: 'attached', timeout: ACTION_TIMEOUT_MS });
-                    try {
-                        await menu.click({ timeout: 3000 });
-                    } catch (e) {
-                        await menu.evaluate((el) => el.click()); // the icon span can have no size; click it directly
-                    }
-                    const item = page.locator('div[routerlink="/pilgrimList"]').first();
-                    await item.waitFor({ state: 'visible', timeout: ACTION_TIMEOUT_MS });
-                    await Promise.all([
-                        page.waitForURL('**/pilgrimList', { timeout: ACTION_TIMEOUT_MS }),
-                        item.click({ timeout: ACTION_TIMEOUT_MS }),
-                    ]);
-                }
-                await page.locator(PILGRIM_ROW_SELECTOR).first().waitFor({ state: 'visible', timeout: PILGRIM_LIST_WAIT_MS });
-                console.log('Opened the Pilgrim List page.');
-                return;
-            } catch (e) {
-                lastError = e;
-                if (STOPPED) throw e;
-                console.log(`⚠️ The Pilgrim List did not show its rows (attempt ${attempt}/${PILGRIM_LIST_ATTEMPTS}): ${e.message.split('\n')[0]}`);
-                await describePilgrimList(page);
-                if (attempt < PILGRIM_LIST_ATTEMPTS) {
-                    // Back to a known page, then open the list through the menu again.
-                    await page.goto(`${SITE}/#/darshan`).catch(() => {});
-                    await sleep(2000);
-                }
+    // The Pilgrim List page contains TWO copies of the table: a mobile one (<mat-row>, hidden on a PC) and a
+    // desktop one (<tr class="mat-row">). Only rows that are really visible may be used.
+    const PILGRIM_ROW_SEL = 'tr.mat-row:visible, mat-row:visible, tr.mat-mdc-row:visible';
+
+    /** Opens the account menu and clicks "Pilgrim List" (the page only opens this way, not by address). */
+    async function openPilgrimList(page, mark) {
+        if (!/pilgrimList/i.test(page.url())) {
+            mark('opening the account menu');
+            const menu = page.locator('span.nav-link.logout-name').first();
+            await menu.waitFor({ state: 'attached', timeout: ACTION_TIMEOUT_MS });
+            const item = page.locator('div[routerlink="/pilgrimList"]').first();
+
+            // The menu icon is an empty span, so a normal click can miss. Try three ways, checking each time
+            // that the "Pilgrim List" entry really appeared.
+            let opened = false;
+            for (let attempt = 1; attempt <= 3 && !opened; attempt++) {
+                try {
+                    if (attempt === 1) await clickOrForce(menu, 3000);
+                    else if (attempt === 2) await menu.evaluate((el) => el.click());
+                    else await menu.evaluate((el) => (el.parentElement || el).click());
+                } catch (e) { /* try the next way */ }
+                opened = await item.waitFor({ state: 'visible', timeout: 2500 }).then(() => true).catch(() => false);
+                if (!opened) console.log(`⚠️ "Pilgrim List" did not show after menu click ${attempt}/3.`);
             }
+            if (!opened && (await item.count()) === 0) throw new Error('The "Pilgrim List" entry never appeared in the account menu.');
+
+            mark('clicking Pilgrim List');
+            await clickOrForce(item, 3500);
+            await waitForRoute(page, /pilgrimList/, ACTION_TIMEOUT_MS);
         }
-        throw lastError;
+        mark('reading the Pilgrim List');
+        await page.locator(PILGRIM_ROW_SEL).first().waitFor({ state: 'visible', timeout: ACTION_TIMEOUT_MS });
+        await page.waitForLoadState('networkidle', { timeout: 4000 }).catch(() => {});
+        console.log('Opened the Pilgrim List page.');
     }
 
     /**
      * Finds the row of a pilgrim (original row number) on the Pilgrim List page.
-     * The pilgrim is recognised by the text remembered from the selection page (name, age ...);
-     * if nothing was remembered, the same row number is used. Returns a locator or null.
+     * The pilgrim is recognised by name / age / gender words remembered from the selection page.
+     * Photo ID words and numbers are IGNORED on purpose: the Pilgrim List shows the Photo ID type and a
+     * masked number, and after an edit the type is "Voter ID" instead of "Aadhaar", so they never match.
+     * Returns a locator or null.
      */
     async function findPilgrimListRow(page, originalRow) {
-        const rows = page.locator(PILGRIM_ROW_SELECTOR);
+        const rows = page.locator(PILGRIM_ROW_SEL);
         const count = await rows.count();
         const texts = [];
         for (let i = 0; i < count; i++) texts.push(normalizeText(await rows.nth(i).innerText().catch(() => '')));
@@ -1832,28 +1782,45 @@ function createBot(botId) {
             return null;
         }
 
-        // Score each list row by how many of ITS words (name, age, gender ...) appear in the text saved
-        // for this pilgrim on the selection page. (The saved text can contain extra words, so the row's
-        // own words are the reliable side.)
-        const ignore = new Set(['edit', 'delete', 'view', 'action', 'actions']);
-        const wordsOf = (t) => [...new Set(String(t).split(/[^a-z0-9]+/).filter((w) => w.length >= 2 && !ignore.has(w)))];
+        const IGNORE = new Set(['edit', 'delete', 'view', 'action', 'actions', 'aadhaar', 'aadhar', 'adhar', 'voter', 'passport', 'id', 'photo', 'type', 'number', 'select',
+            'full', 'name', 'age', 'gender', 'star', 'phone', 'proof', 'card', 'no', 'sno', 'mobile', 'label']);
+        const wordsOf = (t) => [...new Set(String(t).split(/[^a-z0-9]+/).filter((w) =>
+            w.length >= 2 && !IGNORE.has(w) && !(/\d/.test(w) && w.length >= 6) && !/^x+\d*$/.test(w)))];
+        const identWords = wordsOf(identity);
+
         const scoreOf = (t) => {
-            const words = wordsOf(t);
-            return words.length ? words.filter((w) => identity.includes(w)).length / words.length : 0;
+            const rowWords = wordsOf(t);
+            const matched = rowWords.filter((w) => identWords.includes(w));
+            const denom = Math.min(rowWords.length, identWords.length);
+            const hasName = matched.some((w) => w.length >= 3 && /[a-z]/.test(w));
+            return denom && hasName ? matched.length / denom : 0;
         };
 
         const scores = texts.map(scoreOf);
         const bestScore = Math.max(0, ...scores);
-        if (bestScore < 0.6) return null;
+        if (bestScore < 0.5) {
+            console.log(`⚠️ No Pilgrim List row matches pilgrim row ${originalRow}. Saved text: "${identity.slice(0, 80)}"`);
+            texts.slice(0, 8).forEach((t, i) => console.log(`   list row ${i + 1}: "${t.slice(0, 80)}" (match ${Math.round(scores[i] * 100)}%)`));
+            return null;
+        }
         const winners = scores.map((sc, i) => (sc === bestScore ? i : -1)).filter((i) => i >= 0);
-        // several equally good rows: prefer the same row number, otherwise the first one
         const best = winners.includes(originalRow - 1) ? originalRow - 1 : winners[0];
         console.log(`Pilgrim row ${originalRow} is row ${best + 1} on the Pilgrim List (match ${Math.round(bestScore * 100)}%).`);
         return rows.nth(best);
     }
 
+    /** Text of the visible error messages on the edit page (empty string if none). */
+    async function visibleEditErrors(page) {
+        return page.evaluate(() => {
+            const vis = (el) => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+            return [...new Set([...document.querySelectorAll('.error-msg, .text-danger, .mat-error, .invalid-feedback')]
+                .filter(vis).map((e) => (e.innerText || '').replace(/\s+/g, ' ').trim()).filter((t) => t && t !== '*'))].join(' || ');
+        }).catch(() => '');
+    }
+
     /** On the edit page: Photo ID Type = Voter ID, a new random Voter ID number, Update, OK. */
-    async function changePhotoIdToVoterId(page) {
+    async function changePhotoIdToVoterId(page, mark) {
+        mark('selecting Voter ID');
         const typeSelect = page.locator('select[name="proofId"]').first();
         await typeSelect.waitFor({ state: 'visible', timeout: ACTION_TIMEOUT_MS });
 
@@ -1862,80 +1829,100 @@ function createBot(botId) {
         } catch (e) {
             await typeSelect.selectOption({ label: 'Voter ID' });
         }
-        const chosen = await typeSelect.evaluate((el) => el.options[el.selectedIndex] && el.options[el.selectedIndex].text.trim());
+        const chosen = await typeSelect.evaluate((el) => (el.options[el.selectedIndex] && el.options[el.selectedIndex].text.trim()) || '');
         console.log(`Photo ID Type selected: ${chosen}`);
+        if (!/voter/i.test(chosen)) throw new Error(`Photo ID Type is still "${chosen || 'empty'}" after selecting Voter ID.`);
+        await page.waitForTimeout(700); // the page re-draws the number box after the type changes
 
-        const voterId = randomVoterId();
-        const numberInput = page.locator('input[name="proofIdNum"]').first();
-        await numberInput.waitFor({ state: 'visible', timeout: ACTION_TIMEOUT_MS });
-        await numberInput.fill(voterId);
-        await numberInput.press('Tab'); // blur so the page validates the new number
-        console.log(`Photo ID Number entered: ${voterId}`);
+        // Up to 3 tries: the site may refuse a number (already used / not valid); each try uses a NEW random number.
+        let lastPopup = '';
+        for (let attempt = 1; attempt <= 3; attempt++) {
+            mark('typing the Voter ID number');
+            const voterId = randomVoterId();
+            const numberInput = page.locator('input[name="proofIdNum"]').first();
+            await numberInput.waitFor({ state: 'visible', timeout: ACTION_TIMEOUT_MS });
+            await numberInput.click({ timeout: 3000 }).catch(() => {});
+            await numberInput.fill('');
+            await numberInput.fill(voterId);
+            let typed = (await numberInput.inputValue()).toUpperCase();
+            if (typed !== voterId) {
+                await numberInput.fill('');
+                await numberInput.pressSequentially(voterId, { delay: 40 });
+                typed = (await numberInput.inputValue()).toUpperCase();
+            }
+            if (typed !== voterId) throw new Error(`The Photo ID Number box did not accept "${voterId}" (it shows "${typed}").`);
+            await numberInput.press('Tab'); // blur so the page validates the new number
+            console.log(`Photo ID Number entered: ${voterId} (try ${attempt}/3)`);
 
-        await page.locator('button#regi_continue:has-text("Update")').first().click({ timeout: ACTION_TIMEOUT_MS });
+            mark('clicking Update');
+            const updateBtn = page.locator('button#regi_continue:has-text("Update")').first();
+            await updateBtn.waitFor({ state: 'visible', timeout: ACTION_TIMEOUT_MS });
+            await updateBtn.scrollIntoViewIfNeeded().catch(() => {});
+            for (let w = 0; w < 10 && (await updateBtn.isDisabled().catch(() => false)); w++) await page.waitForTimeout(300);
+            if (await updateBtn.isDisabled().catch(() => false)) {
+                throw new Error(`The Update button stays disabled. Site says: ${(await visibleEditErrors(page)) || 'nothing visible'}`);
+            }
+            await clickOrForce(updateBtn, 3500);
 
-        // Popup: "Pilgrim Details has been updated successfully."  -> OK
-        const popup = page.locator('.feedback_form').first();
-        await popup.waitFor({ state: 'visible', timeout: SLOW_WAIT_MS });
-        const text = ((await popup.innerText()) || '').replace(/\s+/g, ' ').trim();
-        if (!/updated successfully/i.test(text)) {
-            throw new Error(`The site did not confirm the update. Popup says: ${text.slice(0, 200)}`);
+            // Popup: "Pilgrim Details has been updated successfully."  -> OK
+            mark('waiting for the Update result popup');
+            const popup = page.locator('.feedback_form').first();
+            const deadline = Date.now() + SLOW_WAIT_MS;
+            let shown = false;
+            while (Date.now() < deadline) {
+                if (STOPPED) throw new Error('Stopped');
+                if (await popup.isVisible().catch(() => false)) { shown = true; break; }
+                await page.waitForTimeout(300);
+            }
+            if (!shown) {
+                throw new Error(`No popup appeared ${SLOW_WAIT_MS / 1000}s after Update. Messages on screen: ${(await visibleEditErrors(page)) || 'none'}`);
+            }
+            const text = ((await popup.innerText()) || '').replace(/\s+/g, ' ').trim();
+            const okBtn = popup.locator('button:has-text("OK")').filter({ hasText: /^\s*ok\s*$/i }).first();
+
+            if (/updated successfully/i.test(text)) {
+                console.log(`✅ ${text.slice(0, 100)}`);
+                mark('clicking OK');
+                await clickOrForce(okBtn, ACTION_TIMEOUT_MS);
+                await popup.waitFor({ state: 'hidden', timeout: ACTION_TIMEOUT_MS }).catch(() => {});
+                return voterId;
+            }
+
+            lastPopup = text.slice(0, 200);
+            console.log(`⚠️ The site did not accept the update (try ${attempt}/3). Popup says: "${lastPopup}"`);
+            await clickOrForce(okBtn, ACTION_TIMEOUT_MS).catch(() => {});
+            await popup.waitFor({ state: 'hidden', timeout: 5000 }).catch(() => {});
         }
-        const shown = ((await popup.locator('.content').first().innerText().catch(() => '')) || text).replace(/\s+/g, ' ').trim();
-        console.log(`✅ ${shown.slice(0, 100)}`);
-        await popup.locator('button:has-text("OK")').filter({ hasText: /^\s*ok\s*$/i }).first().click({ timeout: ACTION_TIMEOUT_MS });
-        await popup.waitFor({ state: 'hidden', timeout: ACTION_TIMEOUT_MS }).catch(() => {});
-        return voterId;
+        throw new Error(`The site refused the Voter ID update 3 times. Last popup: "${lastPopup}"`);
     }
 
     /**
      * Changes the Photo ID of every given pilgrim (original row numbers).
-     * Returns { edited: [rows], removed: [rows], failed: [rows] }
+     * Returns { edited: [rows], removed: [rows], failed: [rows], reasons: { row: "step: message" } }
      *   edited  - Photo ID changed to a new Voter ID
      *   removed - NO Edit button on the Pilgrim List (that pilgrim is already booked / has a transaction):
      *             not edited, and to be dropped from this bot's booking list
-     *   failed  - something went wrong for this pilgrim (not found, update refused ...)
+     *   failed  - something went wrong for this pilgrim; reasons[row] says at WHICH STEP and why
      */
-    /** What the page looked like when an edit failed: site messages, invalid fields, and a screenshot. */
-    async function describeEditFailure(page, row, step) {
-        try {
-            const info = await page.evaluate(() => {
-                const clean = (t) => String(t == null ? '' : t).replace(/\s+/g, ' ').trim().slice(0, 120);
-                const shown = (el) => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
-                const messages = [...document.querySelectorAll('.error-msg, mat-error, .text-danger, .feedback_form')].filter(shown).map((el) => clean(el.innerText)).filter(Boolean);
-                const invalid = [...document.querySelectorAll('.ng-invalid:not(form)')].map((el) => `${el.tagName.toLowerCase()}[name=${el.getAttribute('name') || ''}]`);
-                const update = [...document.querySelectorAll('button#regi_continue')].find((b) => /update/i.test(b.innerText));
-                return { url: location.href, messages, invalid, update: update ? `disabled=${update.disabled}` : 'not on this page',
-                         idBox: document.querySelector('input[name="proofIdNum"]') ? 'present' : 'not on this page' };
-            });
-            console.log(`   [edit diagnostics row ${row}, step "${step}"] page: ${info.url}`);
-            console.log(`   [edit diagnostics row ${row}] messages on screen: ${info.messages.length ? info.messages.join(' || ') : 'none'}`);
-            console.log(`   [edit diagnostics row ${row}] invalid fields: ${info.invalid.length ? info.invalid.join(', ') : 'none'} | Update button: ${info.update} | Photo ID Number box: ${info.idBox}`);
-            const shot = await saveDebugShot(page, `editfail-row${row}`);
-            if (shot) console.log(`   [edit diagnostics row ${row}] screenshot saved: ${shot}`);
-        } catch (e) {
-            console.log(`   [edit diagnostics row ${row}] could not collect: ${e.message.split('\n')[0]}`);
-        }
-    }
-
     async function changePilgrimDetails(page, rows) {
-        const result = { edited: [], removed: [], failed: [] };
+        const result = { edited: [], removed: [], failed: [], reasons: {} };
         for (const row of rows) {
             if (STOPPED) throw new Error('Stopped');
-            let step = 'opening the Pilgrim List';
+            let step = 'starting';
+            const mark = (s) => { step = s; setStep(`Editing pilgrim row ${row}: ${s}`); };
             try {
                 console.log(`--- CHANGING DETAILS OF PILGRIM ROW ${row} ---`);
-                await openPilgrimList(page);
+                await openPilgrimList(page, mark);
 
-                step = 'finding the pilgrim on the Pilgrim List';
+                mark('finding the pilgrim on the list');
                 const listRow = await findPilgrimListRow(page, row);
                 if (!listRow) {
                     console.log(`⚠️ Pilgrim row ${row} was not found on the Pilgrim List. Not edited.`);
                     result.failed.push(row);
+                    result.reasons[row] = 'finding the pilgrim on the list: no matching row';
                     continue;
                 }
 
-                step = 'looking for the Edit button';
                 const editButton = listRow.locator('.btn-edit').first();
                 if (!(await editButton.isVisible().catch(() => false))) {
                     console.log(`🗑 Pilgrim row ${row} has no Edit button (already booked). Not edited; it will be removed from the booking list.`);
@@ -1944,23 +1931,27 @@ function createBot(botId) {
                 }
 
                 // The edit page only opens by clicking Edit (it cannot be opened by address).
-                step = 'opening the Edit Pilgrim page';
-                await Promise.all([
-                    page.waitForURL('**/editPilgrim', { timeout: ACTION_TIMEOUT_MS }),
-                    editButton.click({ timeout: ACTION_TIMEOUT_MS }),
-                ]);
+                mark('clicking Edit');
+                await editButton.scrollIntoViewIfNeeded().catch(() => {});
+                await clickOrForce(editButton, 4000);
+                let onEditPage = await waitForRoute(page, /editPilgrim/, 6000).then(() => true).catch(() => false);
+                if (!onEditPage) {
+                    console.log('⚠️ The Edit page did not open after the first click. Clicking Edit directly in the page...');
+                    await editButton.evaluate((el) => el.click());
+                    await waitForRoute(page, /editPilgrim/, ACTION_TIMEOUT_MS);
+                }
                 console.log('Opened the Edit Pilgrim page.');
 
-                step = 'changing the Photo ID';
-                await changePhotoIdToVoterId(page);
+                await changePhotoIdToVoterId(page, mark);
                 result.edited.push(row);
             } catch (e) {
-                if (STOPPED) throw new Error('Stopped');
-                console.log(`❌ EDIT FAILED for pilgrim row ${row} at step "${step}": ${e.message.split('\n')[0]}`);
-                await describeEditFailure(page, row, step);
+                const why = e.message.split('\n')[0];
+                console.log(`❌ EDIT FAILED for pilgrim row ${row} at step "${step}": ${why}`);
+                const onScreen = await editFailureDiagnostics(page, row, step);
                 result.failed.push(row);
+                result.reasons[row] = `${step}: ${why}${onScreen ? ` | page shows: ${onScreen}` : ''}`;
                 // go back to a known page so the next pilgrim starts clean
-                await page.goto(`${SITE}/#/darshan`).catch(() => {});
+                await page.goto('https://sabarimalaonline.org/#/darshan').catch(() => {});
             }
         }
         return result;
@@ -2296,14 +2287,24 @@ function createBot(botId) {
      * Returns { type: 'popup' | 'pending-slot' | 'blocked' | 'none', text }.
      */
     async function waitForPopupOrMessage(page, proceedButton) {
-        const deadline = Date.now() + 8000;
+        const deadline = Date.now() + 12000; // if the box has not shown the item by then, the page is refreshed (see continueFromWishlistBox)
+        const wishlistProceed = page.locator('#wishlist-box button:has-text("Proceed")').first();
         while (Date.now() < deadline) {
             if (STOPPED) throw new Error('Stopped');
             const texts = await page.locator('.error-msg:visible').allInnerTexts().catch(() => []);
             const text = texts.join(' ').replace(/\s+/g, ' ').trim();
             if (text && MSG_PENDING_SLOT.test(text)) return { type: 'pending-slot', text };
             if (text && MSG_BLOCKED.test(text)) return { type: 'blocked', text };
-            if (await proceedButton.isVisible().catch(() => false)) return { type: 'popup', text: '' };
+
+            // A Proceed popup that is NOT the wishlist box's own button.
+            if (await proceedButton.isVisible().catch(() => false)) {
+                const inWishlistBox = await proceedButton.evaluate((el) => !!el.closest('#wishlist-box')).catch(() => false);
+                if (!inWishlistBox) return { type: 'popup', text: '' };
+            }
+            // No error, and the item now shows in the wishlist box (right corner) with its Proceed button.
+            if ((await wishlistProceed.isVisible().catch(() => false)) && (await wishlistShowsItem(page))) {
+                return { type: 'wishlist', text: '' };
+            }
 
             await page.waitForTimeout(250);
         }
@@ -2322,20 +2323,21 @@ function createBot(botId) {
 
         // An item already in the wishlist (added by hand / loaded late) must not get a second one on top.
         // Restart from login: the wishlist check there continues it (date matches) or clears it.
-        if (await wishlistPresent(page)) {
+        if (await page.locator('#wishlist-box button:has-text("Clear Wishlist")').first().isVisible().catch(() => false)) {
             throw new Error('A wishlist item is on the page before Add to Wishlist. Restarting from login so it is continued or cleared first.');
         }
 
         // ---- Phase 1: Add to Wishlist -> wait for the Proceed popup (retry the click if needed) ----
         let popupShown = false;
+        let viaWishlist = false; // true when the item must be continued with the wishlist box's Proceed button
         for (let attempt = 1; attempt <= ADD_TO_WISHLIST_ATTEMPTS && !popupShown; attempt++) {
             if (STOPPED) throw new Error('Stopped');
+            const addOkBefore = wishlistAddOk;
             try {
                 const addBtn = page.locator('button#regi_continue:has-text("Add to Wishlist")');
                 await addBtn.scrollIntoViewIfNeeded();
                 await addBtn.click({ timeout: ACTION_TIMEOUT_MS });
                 console.log(`Clicked "Add to Wishlist" (attempt ${attempt}/${ADD_TO_WISHLIST_ATTEMPTS}).`);
-                wishlistMayExist = true; // until booked, cleared, or seen empty after a double-check
             } catch (e) {
                 console.log(`⚠️ Could not click "Add to Wishlist" (attempt ${attempt}): ${e.message.split('\n')[0]}`);
                 continue;
@@ -2344,6 +2346,13 @@ function createBot(botId) {
             const outcome = await waitForPopupOrMessage(page, firstProceedButton);
 
             if (outcome.type === 'popup') {
+                popupShown = true;
+                break;
+            }
+
+            if (outcome.type === 'wishlist') {
+                console.log('✅ Add to Wishlist worked: the item is in the wishlist box and the site showed no error.');
+                viaWishlist = true;
                 popupShown = true;
                 break;
             }
@@ -2364,6 +2373,15 @@ function createBot(botId) {
                 throw e;
             }
 
+            // No message, no popup, no item in the box yet. If the site ACCEPTED the add (the form was reset), the item is
+            // in the wishlist but the box has not refreshed: refresh the page and continue from the wishlist box.
+            if (wishlistAddOk > addOkBefore) {
+                console.log('ℹ️ The site accepted Add to Wishlist and showed no error, but the wishlist box has not shown the item yet. Will refresh the page and click Proceed in the wishlist box.');
+                viaWishlist = true;
+                popupShown = true;
+                break;
+            }
+
             // Neither message and no popup: unknown problem.
             console.log(`⚠️ Proceed popup did not appear after attempt ${attempt}. Page says: ${await pageProblemText(page)}`);
             await dumpWishlistDiagnostics(page, 'popup missing');
@@ -2371,7 +2389,7 @@ function createBot(botId) {
             // resets the booking form (empty route/date, disabled button), so retrying here is useless
             // and the wishlist is not cleared. Restart from the login page instead; the wishlist check
             // right after login either finishes this booking (date matches + slot available) or clears it.
-            const siteAccepted = slotApiDiagnostics.some((l) => /addToWishlist\s+2\d\d/i.test(l));
+            const siteAccepted = wishlistAddOk > addOkBefore;
             throw new Error(siteAccepted
                 ? 'The site accepted Add to Wishlist but the Proceed popup did not open (the item may be in the wishlist). Restarting from the login page; the wishlist is checked there.'
                 : 'Add to Wishlist did not open the Proceed popup. Restarting from the login page.');
@@ -2387,7 +2405,83 @@ function createBot(botId) {
             throw new Error('Could not click Add to Wishlist. Restarting from the login page.');
         }
 
-        await checkoutFromProceed(page, null);
+        if (viaWishlist) {
+            await continueFromWishlistBox(page);   // waits for the item, clicks its Proceed, refreshes the page and retries if needed
+            await checkoutFromProceed(page, null, true);
+        } else {
+            await checkoutFromProceed(page, null);
+        }
+    }
+
+    const WISHLIST_REFRESH_TRIES = 3;
+
+    /**
+     * After "Add to Wishlist" was accepted with no error: waits for the item and its Proceed button in the wishlist box
+     * (right corner) and clicks Proceed. If the box does not show the item, or Proceed cannot be clicked, the page is
+     * REFRESHED and it is tried again (up to WISHLIST_REFRESH_TRIES times) before giving up and restarting from login.
+     */
+    async function continueFromWishlistBox(page) {
+        const box = page.locator('#wishlist-box').first();
+        let lastWhy = 'The wishlist box did not show the item';
+        for (let n = 1; n <= WISHLIST_REFRESH_TRIES; n++) {
+            if (STOPPED) throw new Error('Stopped');
+            if (n > 1) {
+                console.log(`🔄 ${lastWhy}. Refreshing the page and trying again (${n}/${WISHLIST_REFRESH_TRIES})...`);
+                cartCalls = []; // only the site's answers to THIS refresh count
+                await reloadAndReport(page).catch((e) => console.log(`⚠️ Refresh problem: ${e.message.split('\n')[0]}`));
+                await page.waitForSelector('#wishlist-box', { state: 'attached', timeout: 15000 }).catch(() => {});
+                await page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => {});
+            }
+
+            const wishlistProceed = box.locator('button:has-text("Proceed")').first();
+            const deadline = Date.now() + (n === 1 ? 8000 : 15000);
+            let ready = false;
+            while (Date.now() < deadline) {
+                if (STOPPED) throw new Error('Stopped');
+                const msg = await visibleSiteMessage(page);
+                const known = msg && siteMessageError(msg);
+                if (known) { console.log(`⚠️ Site message: ${msg}`); throw known; }
+                if ((await wishlistProceed.isVisible().catch(() => false)) && (await wishlistShowsItem(page))) { ready = true; break; }
+                await page.waitForTimeout(300);
+            }
+            if (!ready) {
+                const c = cartCalls[cartCalls.length - 1];
+                if (c && (c.status === 'failed' || c.status >= 400)) {
+                    const be = cartBlockedRestart(`The wishlist box cannot load: the site refused ${c.path} (${c.status}).`);
+                    if (be) throw be;
+                }
+                lastWhy = 'The wishlist box does not show the item or its Proceed button';
+                continue;
+            }
+
+            // The red slot message is filled in a moment after the box appears.
+            await page.waitForTimeout(SLOT_MSG_SETTLE_MS);
+            const slotMsg = await box.locator('#slotMsg').first().innerText({ timeout: 1500 })
+                .then((t) => t.replace(/\s+/g, ' ').trim()).catch(() => '');
+            if (slotMsg) {
+                console.log(`❌ WISHLIST ERROR: "${slotMsg}" (shown in the wishlist box). Not clicking Proceed; clearing the wishlist.`);
+                setStep(`Wishlist says: "${slotMsg}"`);
+                noteSiteMessage('wishlist', slotMsg, [], 'Wishlist item cannot be used');
+                await clearWishlistNow(page, box.locator('button:has-text("Clear Wishlist")').first())
+                    .catch((e) => console.log(`⚠️ Could not clear the wishlist: ${e.message.split('\n')[0]}`));
+                const e = new Error(`Wishlist says "${slotMsg}". Retrying from date selection.`);
+                e.restartFromDate = true; e.siteMessage = slotMsg;
+                throw e;
+            }
+
+            console.log(`Clicking Proceed in the wishlist box (try ${n}/${WISHLIST_REFRESH_TRIES}).`);
+            try {
+                await clickFirstProceed(page, wishlistProceed);
+                return;
+            } catch (e) {
+                if (e && (e.restartFromDate || e.skipUser)) throw e; // a known site message
+                lastWhy = `Proceed could not be clicked (${e.message.split('\n')[0]})`;
+            }
+        }
+        await dumpWishlistDiagnostics(page, 'wishlist Proceed not usable');
+        const giveUp = new Error(`The wishlist Proceed could not be used after ${WISHLIST_REFRESH_TRIES} tries with page refresh (${lastWhy}). Restarting like a first start after a ${FRESH_START_WAIT_MS / 1000}s pause; the wishlist is checked there.`);
+        giveUp.coolDownMs = FRESH_START_WAIT_MS;
+        throw giveUp;
     }
 
     /** A known site message (see MSG_PENDING_SLOT / MSG_BLOCKED) turned into the error the retry loop understands. */
@@ -2463,7 +2557,6 @@ function createBot(botId) {
                 await page.waitForTimeout(300);
             }
             console.log(`⚠️ The page did not react to Proceed button ${n + 1}.${n + 1 < attempts ? ' Trying the next one...' : ''}`);
-            await describeClickBlock(page, button, `Proceed ${n + 1}`); // what sits on top of it + a screenshot
         }
         throw new Error('Proceed was clicked but the page did not move on.');
     }
@@ -2471,7 +2564,7 @@ function createBot(botId) {
     /** After the first Proceed: waits for the payment page's Proceed button, watching for the site's messages. */
     async function waitForPaymentProceed(page) {
         const deadline = Date.now() + SLOW_WAIT_MS;
-        const target = page.locator('button#regi_continue:visible:has-text("Proceed")').first(); // visible: a hidden copy must not hide the real button
+        const target = page.locator('button#regi_continue:has-text("Proceed")').first();
         while (Date.now() < deadline) {
             if (STOPPED) throw new Error('Stopped');
             const msg = await visibleSiteMessage(page);
@@ -2488,27 +2581,16 @@ function createBot(botId) {
      * -> its single "Proceed" button -> "Booking Confirmation" popup.
      * Throws unless the booking is confirmed by that popup.
      */
-    async function checkoutFromProceed(page, preferredButton) {
-        setCritical(true); // payment in progress: the memory safety valve must not close this session now
-        try {
-            await checkoutFromProceedInner(page, preferredButton);
-        } finally {
-            setCritical(false);
-        }
-    }
-
-    async function checkoutFromProceedInner(page, preferredButton) {
+    async function checkoutFromProceed(page, preferredButton, firstProceedDone) {
         // ---- Phase 2: first Proceed -> payment page -> final Proceed ----
         try {
-            await clickFirstProceed(page, preferredButton);
+            if (!firstProceedDone) await clickFirstProceed(page, preferredButton);
 
             await waitForPaymentProceed(page);
             console.log('Payment page Proceed button is visible.');
 
             // Click the final "Proceed" button on the payment gateway
-            // .first() + visible: with two matching buttons (e.g. a hidden copy) a plain page.click() stops with a
-            // "strict mode violation" instead of clicking.
-            await page.locator('button#regi_continue:visible:has-text("Proceed")').first().click({ timeout: SLOW_WAIT_MS });
+            await page.click('button#regi_continue:has-text("Proceed")');
             console.log('Clicked final "Proceed" button on Payment Gateway.');
         } catch (error) {
             if (error && (error.restartFromDate || error.skipUser)) throw error; // the site gave a known message
@@ -2529,6 +2611,8 @@ function createBot(botId) {
             throw new Error('Booking not confirmed: the Booking Confirmation popup ("transaction is successful") did not appear. These pilgrims stay in the remaining list and will be booked again.');
         }
 
+        wishlistExpected = false;
+        cartBlockedStreak = 0;
         console.log('--- ✅ BOOKING CONFIRMED FOR THIS ROUND ---');
     }
 
@@ -2544,9 +2628,13 @@ function createBot(botId) {
     async function run(cfg, logFn, progFn) {
         LOG = logFn;
         progressFn = progFn || (() => {});
-        console.log(`Build: low-memory v5 (bot.js). Up to ${MAX_SESSIONS} browser sessions at once, lite mode ${LITE_MODE ? 'on' : 'off'}.`);
+        console.log(`Build: low-memory v4 (bot.js). Up to ${MAX_SESSIONS} browser sessions at once, lite mode ${LITE_MODE ? 'on' : 'off'}.`);
+        {
+            const m = memoryInfo();
+            const need = 250 + MAX_SESSIONS * 90;
+            if (m.limitMB < need) console.log(`⚠️ Memory: this server has ${m.limitMB} MB, but ${MAX_SESSIONS} open browser sessions need about ${need} MB. If all bots are in the browser at once, the oldest session is closed and reopened when memory is free. For 8 bots use at least 1.5 GB, or set MAX_BROWSER_SESSIONS lower.`);
+        }
         STOPPED = false;
-        wishlistMayExist = false; lastCart = null;
         USERNAME = cfg.username; PASSWORD = cfg.password;
         TARGET_DATES = cfg.dates;
         PILGRIM_ROWS = cfg.pilgrimRows;
@@ -2568,20 +2656,7 @@ function createBot(botId) {
         if (activeContext) activeContext.close().catch(() => {});
     }
 
-    // Hooks for the automated tests only (tests/*.test.js). The app itself never uses them.
-    const _test = {
-        openPilgrimList, findPilgrimListRow, changePilgrimDetails, clearWishlistIfPresent, loginAndOpenBookingPage,
-        quickWishlistCheck, clearWishlistNow, readWishlistItems, wishlistPresent,
-        diagOff: () => diagOff(), get diagIsOn() { return !!diagListeners; },
-        pilgrimIdentity, setCritical,
-        setDates(d) { TARGET_DATES = d; },
-        setFlags(f) { if ('wishlistMayExist' in f) wishlistMayExist = f.wishlistMayExist; },
-        get wishlistMayExist() { return wishlistMayExist; },
-        get currentLive() { return currentLive; },
-        attach(page, live) { diagOn(page); currentLive = live || null; },
-        setLog(fn) { LOG = fn; },
-    };
-    return { run, stop, _test };
+    return { run, stop };
 }
 
-module.exports = { createBot, getSystemStats, _internals: { acquireSessionSlot, memoryValveTick, liveSessions, warmupReserveMB, recentOpens, getSharedBrowser, MAX_SESSIONS, SESSION_MB, MIN_FREE_MB } };
+module.exports = { createBot, getSystemStats };
