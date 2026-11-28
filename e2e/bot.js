@@ -52,6 +52,29 @@ const LEAN_BROWSER_ARGS = [
 ];
 const ANALYTICS_RE = /(google-analytics|googletagmanager|doubleclick|facebook\.net|hotjar|clarity\.ms)/i;
 
+/**
+ * How many wishlist items does the site's own answer (getCartDetails) list? null = answer not readable.
+ * Items are recognised by carrying a date (dd-mm-yyyy / dd/mm/yyyy / yyyy-mm-dd), whatever the field names are.
+ */
+function countServerItems(text) {
+    let data;
+    try { data = JSON.parse(text); } catch (e) { return null; }
+    const dateRe = /\b(\d{2}[-/]\d{2}[-/]\d{4}|\d{4}-\d{2}-\d{2})\b/;
+    let best = 0;
+    const walk = (v, depth) => {
+        if (v == null || depth > 6) return;
+        if (Array.isArray(v)) {
+            const withDate = v.filter((x) => x && typeof x === 'object' && Object.values(x).some((y) => typeof y === 'string' && dateRe.test(y))).length;
+            best = Math.max(best, withDate);
+            v.forEach((x) => walk(x, depth + 1));
+        } else if (typeof v === 'object') {
+            Object.values(v).forEach((x) => walk(x, depth + 1));
+        }
+    };
+    walk(data, 0);
+    return best;
+}
+
 // ---- memory reading (works inside Docker/Railway: reads the container limit, not the host's RAM) ----
 function readNumber(file) {
     try {
@@ -231,6 +254,7 @@ function createBot(botId) {
     //  - wishlistMayExist:    "Add to Wishlist" was clicked and nothing has settled it yet (not booked, not cleared,
     //                         not seen empty after a double-check). While true, an "empty" wishlist is not trusted.
     let lastCart = null;
+    let cartCalls = [];      // the last wishlist/cart requests of this session: { path, status, body, serverItems, at }
     let bookingPageOpenedAt = 0;
     let wishlistMayExist = false;
 
@@ -429,15 +453,28 @@ function createBot(botId) {
         slotApiDiagnostics.push(`${method} ${where} ${status}`);
         if (slotApiDiagnostics.length > 30) slotApiDiagnostics.shift();
     };
+    /** Remembers every wishlist/cart request and what the site answered (used to check the wishlist against the SITE). */
+    function noteCartCall(response, pageUrl) {
+        let pathname = '';
+        try { pathname = new URL(response.url()).pathname; } catch (e) { return; }
+        if (!/cart|wish/i.test(pathname)) return;
+        const entry = { at: Date.now(), path: pathname, status: response.status(), body: '', serverItems: null, onDarshan: /darshan/i.test(pageUrl) };
+        entry.ready = response.text().then((text) => {
+            entry.body = String(text).replace(/\s+/g, ' ').slice(0, 240);
+            if (/getCartDetails/i.test(pathname)) entry.serverItems = countServerItems(text);
+        }).catch(() => {});
+        cartCalls.push(entry);
+        if (cartCalls.length > 10) cartCalls.shift();
+        if (/getCartDetails/i.test(pathname)) lastCart = entry;
+    }
+
     function diagOn(page) {
         if (diagListeners) return;
         const onResponse = (response) => {
             const request = response.request();
             if (request.resourceType() !== 'xhr' && request.resourceType() !== 'fetch') return;
             apiNote(request.method(), response.url(), response.status());
-            if (/getCartDetails/i.test(response.url())) {
-                lastCart = { at: Date.now(), status: response.status(), onDarshan: /darshan/i.test(page.url()) };
-            }
+            noteCartCall(response, page.url());
         };
         const onFailed = (request) => {
             if (request.resourceType() !== 'xhr' && request.resourceType() !== 'fetch') return;
@@ -495,6 +532,7 @@ function createBot(botId) {
             currentLive = liveSession;
             slotApiDiagnostics = []; // "recent requests" in the log must be THIS session's, not the previous one's
             lastCart = null;
+            cartCalls = [];
         } catch (e) {
             if (liveSession) liveSessions.delete(liveSession);
             if (context) await context.close().catch(() => {}); // never leave a session open if setup fails
@@ -1081,44 +1119,86 @@ function createBot(botId) {
     }
 
     /**
-     * Clears the whole wishlist: Clear Wishlist -> "Yes" -> waits until nothing is left.
+     * Asks the SITE (not the screen) whether the wishlist is empty: reloads the booking page and waits for the
+     * site's own answer. The screen alone can lie: after "Yes" the page may drop the item at once while the
+     * site refused the request and still holds it, and a manual check later shows the item again.
+     */
+    async function wishlistEmptyOnSite(page) {
+        const since = Date.now();
+        await page.reload();
+        await page.waitForSelector(ROUTE_SELECTOR, { state: 'visible', timeout: ACTION_TIMEOUT_MS });
+        const answered = await waitForCartAnswer(since, WISHLIST_ANSWER_WAIT_MS);
+        const siteCount = answered && lastCart.serverItems != null ? lastCart.serverItems : null;
+        const onScreen = await waitForWishlist(page, answered ? WISHLIST_AFTER_ANSWER_MS : WISHLIST_NO_ANSWER_SECOND_MS);
+        console.log(`Check against the site after clearing: the site lists ${siteCount == null ? 'an unreadable answer' : `${siteCount} item(s)`}, the page shows ${onScreen ? 'an item' : 'no item'}.`);
+        return !onScreen && !(siteCount > 0);
+    }
+
+    /** Second way to empty the wishlist: the little delete icon of each item (then "Yes" if it asks). */
+    async function deleteWishlistItemsOneByOne(page) {
+        for (let n = 1; n <= 8; n++) {
+            const icon = page.locator('#wishlist-box:visible .item_content .del-wish').first();
+            if ((await icon.count()) === 0) return;
+            const since = Date.now();
+            await icon.evaluate((el) => el.click(), undefined, { timeout: 3000 }); // the icon span has no text and may have no size
+            console.log(`Clicked the delete icon of wishlist item ${n}.`);
+            const yes = page.locator('button.btn-addto-pop:visible:has-text("Yes")').first();
+            if (await yes.waitFor({ state: 'visible', timeout: 2500 }).then(() => true).catch(() => false)) await clickWithFallback(page, yes, 'Yes');
+            const call = await waitForCartCall(since, /getCartDetails|addToWishlist/i, 5000);
+            console.log(call ? `The site answered the delete request: ${call.path} HTTP ${call.status}${call.body ? ` "${call.body.slice(0, 100)}"` : ''}.` : 'ℹ️ No delete request was seen from the page.');
+            await waitForLoaderGone(page, 3000);
+            await wait(400);
+        }
+    }
+
+    /**
+     * Clears the whole wishlist and PROVES it: Clear Wishlist -> "Yes" -> wait for the site's answer ->
+     * reload and ask the site again. If the site still holds the item, the item's delete icon is tried, and if that
+     * fails too the round is restarted with a clear message (never a false "cleared").
      * Waits for the page's loading overlay first, and clicks directly in the page if something still covers a button.
      */
     async function clearWishlistNow(page) {
-        // An open date picker (or any dialog) puts an overlay over the page that swallows clicks.
-        await page.keyboard.press('Escape').catch(() => {});
-        await page.locator('.cdk-overlay-backdrop').first().waitFor({ state: 'detached', timeout: 2000 }).catch(() => {});
-        if (!(await waitForLoaderGone(page, 4000))) console.log('ℹ️ The page loading overlay is still showing. Clicking anyway.');
+        const diagWasOn = !!diagListeners;
+        diagOn(page); // the site's answers are read here, also during the date-waiting loop where they are normally off
+        try {
+            // An open date picker (or any dialog) puts an overlay over the page that swallows clicks.
+            await page.keyboard.press('Escape').catch(() => {});
+            await page.locator('.cdk-overlay-backdrop').first().waitFor({ state: 'detached', timeout: 2000 }).catch(() => {});
+            if (!(await waitForLoaderGone(page, 4000))) console.log('ℹ️ The page loading overlay is still showing. Clicking anyway.');
 
-        const visibleBtn = page.locator(WL_CLEAR_VISIBLE).first();
-        const clearBtn = (await visibleBtn.count()) > 0 ? visibleBtn : page.locator(WL_CLEAR_ANY).first();
-        if ((await clearBtn.count()) === 0) {
-            await describeWishlist(page, 'no Clear Wishlist button');
-            throw new Error('The wishlist shows an item but there is no "Clear Wishlist" button on the page.');
-        }
-        await clickWithFallback(page, clearBtn, 'Clear Wishlist');
-        console.log('Clicked "Clear Wishlist".');
-
-        // Confirmation popup: "Are you sure you want to clear the Wishlist?" -> Yes
-        const yesBtn = page.locator('button.btn-addto-pop:visible:has-text("Yes")').first();
-        await yesBtn.waitFor({ state: 'visible', timeout: ACTION_TIMEOUT_MS });
-        await clickWithFallback(page, yesBtn, 'Yes');
-
-        // Wait until the wishlist is really empty (no Clear button, no item)
-        const gone = await (async () => {
-            const end = Date.now() + ACTION_TIMEOUT_MS;
-            while (Date.now() < end) {
-                if (!(await wishlistPresent(page))) return true;
-                await wait(200);
+            const visibleBtn = page.locator(WL_CLEAR_VISIBLE).first();
+            const clearBtn = (await visibleBtn.count()) > 0 ? visibleBtn : page.locator(WL_CLEAR_ANY).first();
+            if ((await clearBtn.count()) === 0) {
+                await describeWishlist(page, 'no Clear Wishlist button');
+                throw new Error('The wishlist shows an item but there is no "Clear Wishlist" button on the page.');
             }
-            return false;
-        })();
-        if (!gone) {
-            await describeWishlist(page, 'still full after Clear');
-            throw new Error('The wishlist still shows an item after "Clear Wishlist" and "Yes".');
+            const clickedAt = Date.now();
+            await clickWithFallback(page, clearBtn, 'Clear Wishlist');
+            console.log('Clicked "Clear Wishlist".');
+
+            // Confirmation popup: "Are you sure you want to clear the Wishlist?" -> Yes
+            const yesBtn = page.locator('button.btn-addto-pop:visible:has-text("Yes")').first();
+            await yesBtn.waitFor({ state: 'visible', timeout: ACTION_TIMEOUT_MS });
+            await clickWithFallback(page, yesBtn, 'Yes');
+
+            // Let the site's request finish BEFORE looking again (reloading now would cancel it).
+            const call = await waitForCartCall(clickedAt, /getCartDetails|addToWishlist/i, 6000);
+            console.log(call ? `The site answered the clear request: ${call.path} HTTP ${call.status}${call.body ? ` "${call.body.slice(0, 100)}"` : ''}.` : 'ℹ️ No clear request was seen from the page.');
+            await waitForLoaderGone(page, 3000);
+
+            if (!(await wishlistEmptyOnSite(page))) {
+                console.log('⚠️ The wishlist is NOT empty on the site after "Clear Wishlist". Trying the delete icon of each item...');
+                await deleteWishlistItemsOneByOne(page);
+                if (!(await wishlistEmptyOnSite(page))) {
+                    await describeWishlist(page, 'site still holds the wishlist');
+                    throw new Error(`The site did not clear the wishlist (Clear Wishlist and the delete icon both failed; last wishlist requests: ${cartCalls.slice(-4).map((c) => `${c.path} ${c.status}`).join(', ') || 'none seen'}).`);
+                }
+            }
+            console.log('✅ Wishlist cleared (confirmed by the site).');
+            wishlistMayExist = false;
+        } finally {
+            if (!diagWasOn) diagOff();
         }
-        console.log('✅ Wishlist cleared.');
-        wishlistMayExist = false;
     }
 
     /**
@@ -1152,6 +1232,8 @@ function createBot(botId) {
         const items = await readWishlistItems(page);
         console.log(`   [wishlist diagnostics, ${when}] items: ${items.length ? items.map((it, i) => `(${i + 1}) ${itemText(it)}`).join(' | ') : 'none read'} | Clear button visible: ${await page.locator(WL_CLEAR_VISIBLE).first().isVisible().catch(() => false)}`);
         console.log(`   [wishlist diagnostics, ${when}] recent requests: ${slotApiDiagnostics.slice(-8).join(' | ') || 'none seen'}`);
+        const cartLines = cartCalls.slice(-4).map((c) => `${c.path} HTTP ${c.status}${c.serverItems != null ? ` (${c.serverItems} item(s) listed)` : ''}: ${c.body.slice(0, 120) || '(no text)'}`);
+        console.log(`   [wishlist diagnostics, ${when}] what the site answered: ${cartLines.join(' || ') || 'nothing seen'}`);
     }
 
     /** Waits until the site has answered the wishlist request of the booking page after `since`. */
@@ -1162,7 +1244,22 @@ function createBot(botId) {
             if (STOPPED) throw new Error('Stopped');
             await wait(150);
         }
-        return answered();
+        if (!answered()) return false;
+        if (lastCart.ready) await Promise.race([lastCart.ready, wait(1500)]); // the site's answer text (for the item count)
+        return true;
+    }
+
+    /** Waits for a wishlist/cart request (other than the ones passed in `skip`) that started after `since`. */
+    async function waitForCartCall(since, skip, ms) {
+        const find = () => cartCalls.find((c) => c.at >= since && !skip.test(c.path));
+        const end = Date.now() + ms;
+        while (!find() && Date.now() < end) {
+            if (STOPPED) throw new Error('Stopped');
+            await wait(150);
+        }
+        const hit = find();
+        if (hit && hit.ready) await Promise.race([hit.ready, wait(1500)]);
+        return hit || null;
     }
 
     // How long to wait for the "Clear Wishlist" button: shorter once the site has really answered the
@@ -1197,7 +1294,8 @@ function createBot(botId) {
             //    fixed 3 s made a slow answer look like "Wishlist is empty" even though an item was waiting.
             let answered = await waitForCartAnswer(bookingPageOpenedAt, WISHLIST_ANSWER_WAIT_MS);
             refusedCheck();
-            if (answered) console.log(`Wishlist data received from the site (HTTP ${lastCart.status}).`);
+            const siteSays = () => (answered && lastCart && lastCart.serverItems != null ? lastCart.serverItems : null);
+            if (answered) console.log(`Wishlist data received from the site (HTTP ${lastCart.status}${siteSays() != null ? `, ${siteSays()} item(s) listed` : ''}).`);
             else console.log(`ℹ️ The site did not answer the wishlist request within ${WISHLIST_ANSWER_WAIT_MS / 1000}s. The wishlist is looked at again after a page reload.`);
             let found = await appears(answered ? WISHLIST_AFTER_ANSWER_MS : WISHLIST_NO_ANSWER_FIRST_MS);
 
@@ -1205,6 +1303,7 @@ function createBot(botId) {
             if (!found) {
                 const itemTextSeen = await page.locator('#wishlist-box .wishlist-list li').first().isVisible().catch(() => false);
                 const doubt = wishlistMayExist ? 'a previous attempt clicked "Add to Wishlist", so an item may be waiting'
+                    : siteSays() > 0 ? `the site's own answer lists ${siteSays()} item(s) but the page shows none`
                     : itemTextSeen ? 'item details are on the page'
                     : !answered ? 'the site did not answer the wishlist request in time'
                     : '';
@@ -1227,6 +1326,10 @@ function createBot(botId) {
                 const refused = slotApiDiagnostics.slice(-15).filter((l) => /wish/i.test(l) && (/ failed$/.test(l) || / [45]\d\d$/.test(l)));
                 if (refused.length > 0) {
                     throw new Error(`The site refused the wishlist request (${refused[refused.length - 1]}), so the wishlist could not be checked.`);
+                }
+                if (siteSays() > 0) {
+                    console.log(`⚠️ The site's answer lists ${siteSays()} wishlist item(s) but the page does not show them, even after a reload. Continuing; the wishlist is looked at again on every date check.`);
+                    return;
                 }
                 console.log('Wishlist is empty. Continuing.');
                 wishlistMayExist = false;
@@ -2360,6 +2463,7 @@ function createBot(botId) {
                 await page.waitForTimeout(300);
             }
             console.log(`⚠️ The page did not react to Proceed button ${n + 1}.${n + 1 < attempts ? ' Trying the next one...' : ''}`);
+            await describeClickBlock(page, button, `Proceed ${n + 1}`); // what sits on top of it + a screenshot
         }
         throw new Error('Proceed was clicked but the page did not move on.');
     }
@@ -2367,7 +2471,7 @@ function createBot(botId) {
     /** After the first Proceed: waits for the payment page's Proceed button, watching for the site's messages. */
     async function waitForPaymentProceed(page) {
         const deadline = Date.now() + SLOW_WAIT_MS;
-        const target = page.locator('button#regi_continue:has-text("Proceed")').first();
+        const target = page.locator('button#regi_continue:visible:has-text("Proceed")').first(); // visible: a hidden copy must not hide the real button
         while (Date.now() < deadline) {
             if (STOPPED) throw new Error('Stopped');
             const msg = await visibleSiteMessage(page);
@@ -2402,7 +2506,9 @@ function createBot(botId) {
             console.log('Payment page Proceed button is visible.');
 
             // Click the final "Proceed" button on the payment gateway
-            await page.click('button#regi_continue:has-text("Proceed")');
+            // .first() + visible: with two matching buttons (e.g. a hidden copy) a plain page.click() stops with a
+            // "strict mode violation" instead of clicking.
+            await page.locator('button#regi_continue:visible:has-text("Proceed")').first().click({ timeout: SLOW_WAIT_MS });
             console.log('Clicked final "Proceed" button on Payment Gateway.');
         } catch (error) {
             if (error && (error.restartFromDate || error.skipUser)) throw error; // the site gave a known message
@@ -2466,6 +2572,7 @@ function createBot(botId) {
     const _test = {
         openPilgrimList, findPilgrimListRow, changePilgrimDetails, clearWishlistIfPresent, loginAndOpenBookingPage,
         quickWishlistCheck, clearWishlistNow, readWishlistItems, wishlistPresent,
+        diagOff: () => diagOff(), get diagIsOn() { return !!diagListeners; },
         pilgrimIdentity, setCritical,
         setDates(d) { TARGET_DATES = d; },
         setFlags(f) { if ('wishlistMayExist' in f) wishlistMayExist = f.wishlistMayExist; },
