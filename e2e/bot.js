@@ -264,7 +264,7 @@ function createBot(botId) {
     // The site's firewall can answer the wishlist request (getCartDetails) with HTTP 403 "Access Denied" when this
     // session / IP made many requests. While blocked, reloading does not help (and prolongs the block). What works is
     // what a first start does: a quiet pause, then a brand-new browser and a fresh login.
-    const CART_BLOCK_WAITS_MS = [30000, 60000, 120000]; // pause before fresh start 1, 2, 3
+    const CART_BLOCK_WAITS_MS = [5000, 5000, 5000]; // pause before fresh start 1, 2, 3 (kept short on purpose)
     let cartBlockedStreak = 0;
     function cartBlockedRestart(why) {
         if (cartBlockedStreak >= CART_BLOCK_WAITS_MS.length) { cartBlockedStreak = 0; return null; }
@@ -278,7 +278,7 @@ function createBot(botId) {
     let wishlistExpected = false; // an Add to Wishlist was accepted and the item has not been booked/cleared yet
     let wishlistExpectTries = 0;
     const FRESH_START_TRIES = 3;       // how many fresh starts (after a pause) are tried when the expected item is not shown
-    const FRESH_START_WAIT_MS = 20000; // the pause before such a fresh start
+    const FRESH_START_WAIT_MS = 5000;  // the pause before such a fresh start
     let wishlistAddOk = 0;       // number of accepted "Add to Wishlist" calls in this bot's life
     let wishlistTouched = false; // "Add to Wishlist" succeeded earlier: after a restart the wishlist is checked MORE patiently
 
@@ -716,7 +716,7 @@ function createBot(botId) {
 
                         failures++;
                         nextWaitMs = (err && err.coolDownMs) || 0;
-                        if (err && err.restartBrowser) needBrowserRecycle = true;
+                        if (err && err.restartBrowser) { needBrowserRecycle = true; failures = Math.max(0, failures - 1); } // a site block is not a real failure: no long cool-down
                         // Pilgrims that were "in progress" in this round go back to waiting.
                         setStatus(remaining, 'pending', { slot: '', date: '' });
                         if (err && err.skipUser) setStep(`Round ${round}: previous booking not availed. Restarting from login`);
