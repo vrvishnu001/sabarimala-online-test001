@@ -24,39 +24,45 @@ function pruneDebugFolder(keep) {
 //  1. ONE shared Chromium for ALL bots. Every bot session is an isolated browser CONTEXT inside it
 //     (own cookies / storage / login = exactly like a brand-new browser), so extra bots do not start
 //     extra Chrome processes ("spawn ... EAGAIN") and cost far less memory.
-//  2. LITE mode (default): images and analytics trackers are not downloaded. The booking flow does not
-//     need them, and they are a large part of a page's memory. Set LITE_MODE=0 to turn this off.
+//  2. LITE mode (default in headless): images and analytics trackers are not downloaded. When running
+//     in a visible window (HEADLESS=false) or LITE_MODE=0, images stay enabled so security checks render.
 //  3. MEMORY GUARD: a new browser session only starts while there is free memory and a free slot.
 //     Extra bots wait in line (and say so in their console) instead of getting the whole server
 //     killed by the operating system for running out of memory. A session holds its slot only
 //     while it is open, so bots that are waiting out a cool-down use no memory.
 //  4. STAGGERED starts: sessions open ~1 s apart, so 10 bots starting together do not spike memory/CPU.
 //
-// Tune with environment variables:  MAX_BROWSER_SESSIONS, MIN_FREE_MB, OPEN_GAP_MS, LITE_MODE
+// Tune with environment variables:  MAX_BROWSER_SESSIONS, MIN_FREE_MB, OPEN_GAP_MS, LITE_MODE, WAF_MANUAL_WAIT_MS
 // ---------------------------------------------------------------------------------------------
 const LITE_MODE = process.env.LITE_MODE !== '0';
-const LEAN_BROWSER_ARGS = [
-    '--disable-dev-shm-usage',   // Docker/Railway have a tiny /dev/shm; use normal temp files instead
-    '--disable-gpu',
-    '--disable-software-rasterizer',
-    '--disable-extensions',
-    '--disable-background-networking',
-    '--disable-component-update',
-    '--disable-sync',
-    '--disable-translate',
-    '--disable-default-apps',
-    '--disable-breakpad',
-    '--no-first-run',
-    '--mute-audio',
-    '--metrics-recording-only',
-    ...(process.env.LOW_MEM_FLAGS === '0' ? ['--disable-features=IsolateOrigins,site-per-process'] : []), // fewer renderer processes
-    ...(LITE_MODE ? ['--blink-settings=imagesEnabled=false'] : []),
-    ...(process.env.LOW_MEM_FLAGS !== '0' ? [
-        '--enable-low-end-device-mode',        // Chromium's own small-memory mode: smaller caches and buffers
-        '--js-flags=--max-old-space-size=160', // a page's JavaScript heap may not grow beyond 160 MB
-        '--disable-features=IsolateOrigins,site-per-process,BackForwardCache,TranslateUI,AutofillServerCommunication',
-    ] : []),
-];
+const WAF_MANUAL_WAIT_MS = Number(process.env.WAF_MANUAL_WAIT_MS) || 180000; // 3 minutes for manual WAF verification
+
+function buildBrowserArgs(headless) {
+    // Keep images enabled when running in a visible window so AWS WAF challenges render properly
+    const disableImages = LITE_MODE && headless;
+    return [
+        '--disable-dev-shm-usage',   // Docker/Railway have a tiny /dev/shm; use normal temp files instead
+        '--disable-gpu',
+        '--disable-software-rasterizer',
+        '--disable-extensions',
+        '--disable-background-networking',
+        '--disable-component-update',
+        '--disable-sync',
+        '--disable-translate',
+        '--disable-default-apps',
+        '--disable-breakpad',
+        '--no-first-run',
+        '--mute-audio',
+        '--metrics-recording-only',
+        ...(process.env.LOW_MEM_FLAGS === '0' ? ['--disable-features=IsolateOrigins,site-per-process'] : []),
+        ...(disableImages ? ['--blink-settings=imagesEnabled=false'] : []),
+        ...(process.env.LOW_MEM_FLAGS !== '0' ? [
+            '--enable-low-end-device-mode',
+            '--js-flags=--max-old-space-size=160',
+            '--disable-features=IsolateOrigins,site-per-process,BackForwardCache,TranslateUI,AutofillServerCommunication',
+        ] : []),
+    ];
+}
 const ANALYTICS_RE = /(google-analytics|googletagmanager|doubleclick|facebook\.net|hotjar|clarity\.ms)/i;
 
 // ---- memory reading (works inside Docker/Railway: reads the container limit, not the host's RAM) ----
@@ -95,14 +101,12 @@ function memoryInfo() {
 }
 
 // ---- how many browser sessions may be open at once ----
-const BASE_MB = Number(process.env.BASE_MB) || 220;          // Node + the shared Chromium itself
-const SESSION_MB = Number(process.env.SESSION_MB) || 65;     // one open bot session (measured: 4 bots = about 500 MB)
+const BASE_MB = Number(process.env.BASE_MB) || 220;
+const SESSION_MB = Number(process.env.SESSION_MB) || 65;
 const MIN_FREE_MB = Number(process.env.MIN_FREE_MB) || 110;
-// The first GUARANTEED_SESSIONS bots NEVER wait in a queue (the memory check below is skipped for them).
-// Only bots beyond that wait for free memory. The safety valve (CRITICAL_FREE_MB) still protects the server.
 const GUARANTEED_SESSIONS = Number(process.env.GUARANTEED_SESSIONS) || 8;
 const MAX_SESSIONS = Number(process.env.MAX_BROWSER_SESSIONS)
-    || Math.max(GUARANTEED_SESSIONS, Math.min(30, Math.floor((memoryInfo().limitMB - BASE_MB) / SESSION_MB))); // never fewer than 8 bots at once
+    || Math.max(GUARANTEED_SESSIONS, Math.min(30, Math.floor((memoryInfo().limitMB - BASE_MB) / SESSION_MB)));
 let sessionsActive = 0;
 let sessionsWaiting = 0;
 
@@ -159,22 +163,19 @@ async function staggerOpen() {
 }
 
 // ---- the one shared Chromium ----
-// Chromium slowly grows over many hours. When every bot is idle (waiting out a cool-down) and the browser is
-// older than BROWSER_RECYCLE_MS, it is closed; the next session starts a fresh, small one.
 const BROWSER_RECYCLE_MS = (Number(process.env.BROWSER_RECYCLE_MIN) || 30) * 60 * 1000;
-const sharedBrowsers = new Map(); // "headless|chrome" -> { browser } or { launching }
+const sharedBrowsers = new Map();
 
 setInterval(() => {
     if (sessionsActive > 0 || sessionsWaiting > 0 || liveSessions.size > 0) return;
     for (const [key, e] of sharedBrowsers) {
         if (e.browser && Date.now() - e.startedAt > BROWSER_RECYCLE_MS) {
-            sharedBrowsers.delete(key); // removed first, so the next session launches a new one
+            sharedBrowsers.delete(key);
             e.browser.close().catch(() => {});
         }
     }
 }, 60000).unref();
 
-// Logins of all bots go through one line, a few seconds apart (a burst of simultaneous logins from one IP looks like an attack).
 const LOGIN_GAP_MS = Number(process.env.LOGIN_GAP_MS) || 2500;
 let lastLoginAt = 0;
 let loginLine = Promise.resolve();
@@ -195,12 +196,12 @@ async function getSharedBrowser(headless, useInstalledChrome) {
     if (entry && entry.launching) return entry.launching;
 
     const launching = (async () => {
-        const opts = { headless, args: LEAN_BROWSER_ARGS };
+        const opts = { headless, args: buildBrowserArgs(headless) };
         if (useInstalledChrome) opts.channel = 'chrome';
         const browser = await chromium.launch(opts);
         browser.on('disconnected', () => {
             const cur = sharedBrowsers.get(key);
-            if (cur && cur.browser === browser) sharedBrowsers.delete(key); // crashed: the next session relaunches it
+            if (cur && cur.browser === browser) sharedBrowsers.delete(key);
         });
         sharedBrowsers.set(key, { browser, startedAt: Date.now() });
         return browser;
@@ -221,18 +222,16 @@ function createBot(botId) {
         error: (...a) => LOG(a.map(x => (x && x.message) || x).join(' ')),
     };
     let STOPPED = false;
-    let killedForMemory = ''; // set when the memory safety valve closed this bot's session
-    let activeContext = null; // this bot's current browser context (its own session inside the shared Chromium)
+    let killedForMemory = '';
+    let activeContext = null;
 
-    // ---- Live booking progress (shown at the top of the console in the UI) ----
-    // One entry per pilgrim row: status = 'pending' | 'booking' | 'booked'.
     let progressFn = () => {};
     let progress = { items: [], step: '', round: 0, session: 0 };
-    let lastDate = '';   // date picked in the current round, e.g. "Nov 24 2026"
-    let lastSlot = '';   // slot picked in the current round, e.g. "05:00 - 06:00"
+    let lastDate = '';
+    let lastSlot = '';
     const emitProgress = () => { try { progressFn(JSON.parse(JSON.stringify(progress))); } catch (e) { /* never break the bot */ } };
     const setStep = (text) => { progress.step = text; emitProgress(); };
-    // One-line status printed INTO the console log, so it is visible even if the page has no status panel.
+
     const logSummary = () => {
         const items = progress.items;
         if (!items.length) return;
@@ -248,8 +247,7 @@ function createBot(botId) {
             (items.some((i) => i.skipped && i.status !== 'booked') ? ` | Skipped (retry later): ${items.filter((i) => i.skipped && i.status !== 'booked').map((i) => 'row ' + i.row + (i.note ? ` - site said: "${i.note.split('"')[1] || ''}"` : '')).join(', ')}` : '') +
             (lm ? ` | Last site message: "${lm.text}" -> ${lm.action}` : ''));
     };
-    // Remembers the last message the SITE showed (and what the bot did about it), per pilgrim and overall,
-    // so it is visible in the status panel at the top of the console.
+
     const noteSiteMessage = (kind, text, rows, action) => {
         const at = new Date().toISOString();
         progress.lastMessage = { kind, text, action, at, rows };
@@ -263,24 +261,21 @@ function createBot(botId) {
         for (const it of progress.items) {
             if (rows.includes(it.row)) {
                 Object.assign(it, { status }, extra || {});
-                if (status !== 'pending' && !(extra && 'note' in extra)) it.note = ''; // moving on: the old message no longer applies
+                if (status !== 'pending' && !(extra && 'note' in extra)) it.note = '';
             }
         }
         emitProgress();
         logSummary();
     };
     let slotApiDiagnostics = [];
-    let cartCalls = [];          // this session's cart / wishlist API calls: { path, status, body } (what the site really answered)
-    let wishlistExpected = false; // an Add to Wishlist was accepted and the item has not been booked/cleared yet
+    let cartCalls = [];
+    let wishlistExpected = false;
     let wishlistExpectTries = 0;
-    const FRESH_START_TRIES = 3;       // how many fresh starts (after a pause) are tried when the expected item is not shown
-    const FRESH_START_WAIT_MS = 10000; // the pause before such a fresh start
-    let wishlistAddOk = 0;       // number of accepted "Add to Wishlist" calls in this bot's life
-    let wishlistTouched = false; // "Add to Wishlist" succeeded earlier: after a restart the wishlist is checked MORE patiently
+    const FRESH_START_TRIES = 3;
+    const FRESH_START_WAIT_MS = 10000;
+    let wishlistAddOk = 0;
+    let wishlistTouched = false;
 
-    // Set these as environment variables, or replace the placeholders below.
-    //   Windows (cmd):        set SABARI_USER=xxxx && set SABARI_PASS=xxxx && node uthai.js
-    //   Windows (PowerShell): $env:SABARI_USER="xxxx"; $env:SABARI_PASS="xxxx"; node uthai.js
     let USERNAME = process.env.SABARI_USER || '';
     let PASSWORD = process.env.SABARI_PASS || '';
 
@@ -288,32 +283,15 @@ function createBot(botId) {
     // --- 1. CONFIGURATION CONSTANTS ---
     // -------------------------------------------------------------------------
 
-    // Dates to check (use 3-letter month format: Jan, Feb, Mar, Apr, May, Jun, Jul, Aug, Sep, Oct, Nov, Dec)
-    // Put your most preferred date FIRST. The first one found available is selected.
     let TARGET_DATES = [
         { label: 'Nov 24', day: '24', month: 'Nov', year: '2026' },
         { label: 'Dec 17', day: '17', month: 'Dec', year: '2026' },
-        // { label: 'Jan 14', day: '14', month: 'Jan', year: '2027' },
     ];
 
-    // Pilgrim rows to tick on the pilgrim selection page (row numbers, starting from 1).
-    // Example: [1, 3] selects the 1st and 3rd pilgrim rows.
-    let PILGRIM_ROWS = [2,3,4,5];
-
-    // Nominee details. The site has one nominee row per selected pilgrim, and this
-    // SAME nominee is filled in EVERY row (2, 3, 4, 5 pilgrims... any count).
-    //   name:     letters and spaces only, max 32 characters
-    //   age:      digits only, max 3 digits
-    //   relation: Father, Mother, Son, Daughter, Brother, Sister, Spouse
+    let PILGRIM_ROWS = [2, 3, 4, 5];
     let DEFAULT_NOMINEE = { name: 'Example Nominee', age: '30', relation: 'Father' };
+    let NOMINEE_OVERRIDES = {};
 
-    // Optional: use a different nominee for a specific pilgrim row (row number starts at 1).
-    // Rows not listed here use DEFAULT_NOMINEE.
-    let NOMINEE_OVERRIDES = {
-        // 2: { name: 'Kumar', age: '28', relation: 'Brother' },
-    };
-
-    // Relation name -> dropdown option value on the site
     const RELATION_VALUES = {
         father: '1',
         mother: '2',
@@ -324,79 +302,36 @@ function createBot(botId) {
         spouse: '11',
     };
 
-    // The specific Route option value for "Pamba - Marakkoottam - 4 Kms"
     let ROUTE_VALUE = '1';
     const ROUTE_SELECTOR = 'select[name="reportingPlace"]';
-
-    // Selector for any available time slot div (used to check if slots loaded)
     const AVAILABLE_SLOT_SELECTOR = 'div.slot-dar-5:has-text("Availability:")';
-
-    // Selector for the clickable parent element of the time slot
     const TIME_SLOT_CLICK_PARENT = '.slot-media:has(.slot-dar-5:has-text("Availability:"))';
 
-    // Slot selection mode:
-    //   1 = AUTO       -> script picks the slot itself (first slot that fits all pilgrims,
-    //                     otherwise the slot with the most seats).
-    //   0 = PARTICULAR -> script picks only from SLOT_PREFERENCES below.
     let AUTO_SLOT_SELECTION = 1;
-
-    // Used only when AUTO_SLOT_SELECTION = 0. Write the time exactly as the site shows it.
-    // Put your most preferred slot FIRST; the first one that has seats is selected.
-    // If none of them has seats, the round restarts (it will NOT fall back to another slot).
-    let SLOT_PREFERENCES = [
-        '05:00 - 06:00',
-        // '10:00 - 11:00',
-        // '11:00 - 12:00',
-    ];
+    let SLOT_PREFERENCES = ['05:00 - 06:00'];
 
     const MONTH_NAMES = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
 
-    // --- Timeout settings ---
-    // Every click / fill / wait / navigation gives up after this many ms (Playwright's default is 30000).
     const ACTION_TIMEOUT_MS = 10000;
-    // Only two waits stay longer, because the site can be slow there: the slot cards
-    // loading after the route is picked, and the payment page loading after "Proceed".
     const SLOW_WAIT_MS = 30000;
 
-    // --- Never-stop retry settings ---
-    // If a round fails (no slot, page error, booking not confirmed...), the whole flow restarts
-    // from the first step (the wishlist is cleared again) and the same pilgrims are retried.
-    //   * MAX_RETRIES retries (default 5), RETRY_DELAY_MS apart, reuse the same browser.
-    //   * If the retries are used up, the browser is closed, the bot waits COOLDOWN_MS
-    //     (default 1 minute) and then starts again from a FRESH browser and a fresh LOGIN.
-    //   * The bot NEVER gives up. It ends only when every pilgrim is booked, or you press Stop.
     let MAX_RETRIES = 5;
     let RETRY_DELAY_MS = 5000;
     let COOLDOWN_MS = 60000;
 
-    // Wishlist check: how long to wait for the "Clear Wishlist" button before the wishlist is
-    // judged empty. If WISHLIST_DOUBLE_CHECK is true, the page is reloaded ONCE and checked again
-    // before trusting "empty" (costs a few seconds per round; set to false to skip it).
     const WISHLIST_WAIT_MS = 3000;
-    const WISHLIST_RELOADS = 2;          // the page is reloaded and checked again this many times before the wishlist is called empty
-    const WISHLIST_DOUBLE_CHECK = false; // fresh browser every attempt, so no extra reload is needed
+    const WISHLIST_RELOADS = 2;
+    const WISHLIST_DOUBLE_CHECK = false;
 
-    // How many times to click "Add to Wishlist" if the Proceed popup does not appear.
     const ADD_TO_WISHLIST_ATTEMPTS = 3;
-    // The site books at most 5 pilgrims at a time ("Others (Upto 5 Pilgrims)"). With more pilgrims than that, each round
-    // books up to 5 (or fewer if the slot has fewer seats) and the next round takes the next ones.
     const MAX_PILGRIMS_PER_BOOKING = 5;
 
-    // --- Booking success check ---
-    // A round counts as BOOKED ONLY when the "Booking Confirmation" popup appears after the final
-    // "Proceed" and it says the transaction is successful, e.g.:
-    //   <div class="feedback_form"> Booking Confirmation ... Your transaction is successful with
-    //   Transaction ID:1928712499 ... Please rate Us ... <button id="regi_continue"> OK </button>
-    // If a popup appears but does NOT say that, or nothing appears, the round FAILED and the whole
-    // flow restarts from a fresh browser and a fresh login.
-    const FEEDBACK_WAIT_MS = 60000; // how long to wait for the popup after the final "Proceed"
+    const FEEDBACK_WAIT_MS = 60000;
     const CONFIRM_POPUP_SELECTOR = '.feedback_form';
     const CONFIRM_OK_SELECTOR = '.feedback_form button#regi_continue, .feedback_form button.btn-addto-pop';
     const CONFIRM_SUCCESS_REGEX = /transaction is successful|transaction id\s*:?\s*\d+/i;
-    let lastTransactionId = ''; // Transaction ID read from the popup of the latest confirmed booking
+    let lastTransactionId = '';
 
-    // Remembers who each pilgrim row is (by its text), so after some pilgrims are booked
-    // and the list changes, the remaining ones are still found correctly.
     const pilgrimIdentity = {};
 
     // -------------------------------------------------------------------------
@@ -405,7 +340,6 @@ function createBot(botId) {
 
     const hostOf = (url) => { try { return new URL(url).hostname || 'unknown host'; } catch (e) { return 'unknown host'; } };
 
-    /** Waits ms milliseconds but returns early if Stop is pressed. */
     async function sleep(ms) {
         const end = Date.now() + ms;
         while (!STOPPED && Date.now() < end) {
@@ -413,7 +347,6 @@ function createBot(botId) {
         }
     }
 
-    // ---- request diagnostics (the "Slot API activity" / "recent requests" lines in the log) ----
     let diagListeners = null;
     const apiNote = (method, url, status) => {
         let where = hostOf(url);
@@ -423,10 +356,16 @@ function createBot(botId) {
                 where = u.hostname + u.pathname;
             }
         } catch (e) { /* keep host only */ }
-        if (/addToWishlist/i.test(url) && String(status).startsWith('2')) { wishlistTouched = true; wishlistAddOk++; wishlistExpected = true; wishlistExpectTries = 0; }
+        if (/addToWishlist/i.test(url) && String(status).startsWith('2')) {
+            wishlistTouched = true;
+            wishlistAddOk++;
+            wishlistExpected = true;
+            wishlistExpectTries = 0;
+        }
         slotApiDiagnostics.push(`${method} ${where} ${status}`);
         if (slotApiDiagnostics.length > 30) slotApiDiagnostics.shift();
     };
+
     function diagOn(page) {
         if (diagListeners) return;
         const onResponse = (response) => {
@@ -435,13 +374,13 @@ function createBot(botId) {
             if (rType !== 'xhr' && rType !== 'fetch' && rType !== 'document') return;
             apiNote(request.method(), response.url(), response.status());
             if (/tofcart|wishlist|cart/i.test(response.url())) {
-                let path = response.url();
-                try { path = new URL(response.url()).pathname; } catch (e) { /* keep */ }
-                const entry = { path, status: response.status(), body: '' };
+                let p = response.url();
+                try { p = new URL(response.url()).pathname; } catch (e) { /* keep */ }
+                const entry = { path: p, status: response.status(), body: '' };
                 cartCalls.push(entry);
                 if (cartCalls.length > 8) cartCalls.shift();
                 response.text().then((t) => {
-                    try { const j = JSON.parse(t); if (j && typeof j.cartId === 'number') entry.cartId = j.cartId; } catch (e) { /* not JSON */ }
+                    try { const j = JSON.parse(t); if (j && typeof j.cartId === 'number') entry.cartId = j.cartId; } catch (e) { /* ignore */ }
                     entry.body = t.replace(/\s+/g, ' ').slice(0, 300);
                 }).catch(() => {});
             }
@@ -451,9 +390,9 @@ function createBot(botId) {
             if (rType !== 'xhr' && rType !== 'fetch' && rType !== 'document') return;
             apiNote(request.method(), request.url(), 'failed');
             if (/tofcart|wishlist|cart/i.test(request.url())) {
-                let path = request.url();
-                try { path = new URL(request.url()).pathname; } catch (e) { /* keep */ }
-                cartCalls.push({ path, status: 'failed', body: '' });
+                let p = request.url();
+                try { p = new URL(request.url()).pathname; } catch (e) { /* keep */ }
+                cartCalls.push({ path: p, status: 'failed', body: '' });
                 if (cartCalls.length > 8) cartCalls.shift();
             }
         };
@@ -461,6 +400,7 @@ function createBot(botId) {
         page.on('requestfailed', onFailed);
         diagListeners = { page, onResponse, onFailed };
     }
+
     function diagOff() {
         if (!diagListeners) return;
         const { page, onResponse, onFailed } = diagListeners;
@@ -469,10 +409,57 @@ function createBot(botId) {
         diagListeners = null;
     }
 
+    /** Detects AWS WAF human-verification / challenge screens on the current page. */
+    async function isWafChallengeVisible(page) {
+        try {
+            const title = (await page.title().catch(() => '')).toLowerCase();
+            if (title.includes('confirm you are human') || title.includes('waf')) return true;
+            const text = (await page.locator('body').innerText({ timeout: 1500 }).catch(() => '')).toLowerCase();
+            return text.includes("let's confirm you are human") || text.includes('complete the security check before continuing');
+        } catch (e) {
+            return false;
+        }
+    }
+
     /**
-     * Opens a brand-new, fully isolated browser session (own cookies / storage, so the next step is a
-     * fresh login) inside the shared Chromium.
+     * Waits up to `maxWaitMs` for the user to manually complete the AWS WAF challenge in a visible browser.
+     * Returns true once `#email` or an active booking view appears; false if still challenged when time runs out.
      */
+    async function waitForManualWafClearance(page, maxWaitMs) {
+        const deadline = Date.now() + maxWaitMs;
+        let lastNoticeAt = 0;
+        console.log(`🛑 AWS WAF human verification ("Let's confirm you are human") is shown.`);
+        if (HEADLESS) {
+            console.log(`⚠️ Bot is currently running in HEADLESS mode. Turn off Headless (HEADLESS=false) so a visible browser opens and you can complete the security check manually.`);
+        } else {
+            console.log(`👉 Please complete the security check ("Begin" -> solve puzzle) in the open browser window. Waiting up to ${Math.round(maxWaitMs / 1000)}s...`);
+        }
+        setStep('Waiting for manual AWS WAF verification in browser');
+
+        while (Date.now() < deadline) {
+            if (STOPPED) throw new Error('Stopped');
+
+            const ready = await Promise.race([
+                page.locator('#email').first().waitFor({ state: 'visible', timeout: 800 }).then(() => true).catch(() => false),
+                page.locator('#container').first().waitFor({ state: 'visible', timeout: 800 }).then(() => true).catch(() => false),
+                page.locator('#wishlist-box').first().waitFor({ state: 'attached', timeout: 800 }).then(() => true).catch(() => false),
+                page.locator(ROUTE_SELECTOR).first().waitFor({ state: 'visible', timeout: 800 }).then(() => true).catch(() => false),
+            ]);
+            if (ready && !(await isWafChallengeVisible(page))) {
+                console.log('✅ AWS WAF check cleared. Continuing...');
+                return true;
+            }
+
+            if (Date.now() - lastNoticeAt >= 15000) {
+                lastNoticeAt = Date.now();
+                const remSec = Math.max(0, Math.round((deadline - Date.now()) / 1000));
+                console.log(`⏳ Still waiting for AWS WAF verification to finish (${remSec}s remaining)...`);
+            }
+            await page.waitForTimeout(1000);
+        }
+        return false;
+    }
+
     async function openSession() {
         cartCalls = [];
         diagListeners = null;
@@ -491,7 +478,8 @@ function createBot(botId) {
                 reducedMotion: 'reduce',
                 acceptDownloads: false,
             });
-            if (LITE_MODE) await context.route(ANALYTICS_RE, (route) => route.abort());
+            // Only block analytics trackers in headless mode so visible WAF challenges have full assets
+            if (LITE_MODE && HEADLESS) await context.route(ANALYTICS_RE, (route) => route.abort());
             activeContext = context;
             page = await context.newPage();
             liveSession = {
@@ -869,16 +857,30 @@ function createBot(botId) {
             await page.waitForSelector('#email', { state: 'visible', timeout: LOGIN_WAIT_MS });
             needLogin = true;
         } catch (e) {
-            const alreadyInApp = await Promise.race([
-                page.locator('#container').first().waitFor({ state: 'visible', timeout: 3000 }).then(() => true).catch(() => false),
-                page.locator('#wishlist-box').first().waitFor({ state: 'attached', timeout: 3000 }).then(() => true).catch(() => false),
-                page.locator(ROUTE_SELECTOR).first().waitFor({ state: 'visible', timeout: 3000 }).then(() => true).catch(() => false),
-            ]);
-            if (!alreadyInApp) {
-                await logPageSnapshot('login form not shown');
-                throw new Error(`Login form (#email) did not appear within ${LOGIN_WAIT_MS / 1000}s and no active session UI was found.`);
+            if (await isWafChallengeVisible(page)) {
+                const cleared = await waitForManualWafClearance(page, WAF_MANUAL_WAIT_MS);
+                if (!cleared) {
+                    await logPageSnapshot('AWS WAF still active');
+                    const wafErr = new Error(`Blocked by AWS WAF security check ("Let's confirm you are human") after waiting ${Math.round(WAF_MANUAL_WAIT_MS / 1000)}s.`);
+                    wafErr.coolDownMs = Math.max(COOLDOWN_MS, 30000);
+                    throw wafErr;
+                }
+                needLogin = await page.locator('#email').first().isVisible().catch(() => false);
+            } else {
+                const alreadyInApp = await Promise.race([
+                    page.locator('#container').first().waitFor({ state: 'visible', timeout: 3000 }).then(() => true).catch(() => false),
+                    page.locator('#wishlist-box').first().waitFor({ state: 'attached', timeout: 3000 }).then(() => true).catch(() => false),
+                    page.locator(ROUTE_SELECTOR).first().waitFor({ state: 'visible', timeout: 3000 }).then(() => true).catch(() => false),
+                ]);
+                if (!alreadyInApp) {
+                    await logPageSnapshot('login form not shown');
+                    const saw405OrWaf = slotApiDiagnostics.some((d) => / 405$|awswaf/i.test(d));
+                    const err = new Error(`Login form (#email) did not appear within ${LOGIN_WAIT_MS / 1000}s and no active session UI was found.`);
+                    if (saw405OrWaf) err.coolDownMs = Math.max(COOLDOWN_MS, 30000);
+                    throw err;
+                }
+                needLogin = false;
             }
-            needLogin = false;
         }
 
         if (needLogin) {
@@ -2081,7 +2083,6 @@ function createBot(botId) {
             console.log(`   [wishlist diagnostics: ${label}] fields the SITE marks invalid: ${info.invalid.length ? info.invalid.join(' || ') : 'none'}`);
             console.log(`   [wishlist diagnostics: ${label}] slot cards: ${info.slots.length ? info.slots.join(' || ') : 'none on page'}`);
             console.log(`   [wishlist diagnostics: ${label}] last requests: ${slotApiDiagnostics.slice(-8).join(' | ') || 'none seen'}`);
-            const fs = require('fs');
             fs.mkdirSync('debug', { recursive: true });
             const file = `debug/bot${botId}-wishlist-${Date.now()}.png`;
             await page.screenshot({ path: file, fullPage: true, timeout: 5000 });
@@ -2390,13 +2391,15 @@ function createBot(botId) {
     // --- 4. EXECUTION ---
     // -------------------------------------------------------------------------
 
-    let HEADLESS = true;
+    let HEADLESS = false; // Default to visible window so manual AWS WAF security checks can be completed
     let USE_INSTALLED_CHROME = false;
 
     async function run(cfg, logFn, progFn) {
         LOG = logFn;
         progressFn = progFn || (() => {});
-        console.log(`Build: low-memory v4 (bot.js). Up to ${MAX_SESSIONS} browser sessions at once, lite mode ${LITE_MODE ? 'on' : 'off'}.`);
+        HEADLESS = cfg.headless === true; // Only run headless when explicitly requested in cfg
+        USE_INSTALLED_CHROME = !!cfg.useInstalledChrome;
+        console.log(`Build: low-memory v4 (bot.js). Up to ${MAX_SESSIONS} browser sessions at once, headless ${HEADLESS ? 'on' : 'off'}, lite mode ${LITE_MODE && HEADLESS ? 'on' : 'off'}.`);
         {
             const m = memoryInfo();
             const need = BASE_MB + Math.min(MAX_SESSIONS, GUARANTEED_SESSIONS) * SESSION_MB;
@@ -2425,8 +2428,6 @@ function createBot(botId) {
         MAX_RETRIES = cfg.maxRetries || 5;
         RETRY_DELAY_MS = (cfg.retryDelaySec || 5) * 1000;
         COOLDOWN_MS = (cfg.cooldownSec || 60) * 1000;
-        HEADLESS = cfg.headless !== false;
-        USE_INSTALLED_CHROME = !!cfg.useInstalledChrome;
         await runBookingBot();
     }
 
