@@ -899,47 +899,92 @@ function createBot(botId) {
      * Initial steps: open the site, login if needed, go to the Virtual-Q booking page,
      * then clear the wishlist if it has an item. Runs at the start of EVERY round.
      */
-    async function loginAndOpenBookingPage(page, remaining) {
-        await waitLoginTurn(); // other bots log in one at a time, a few seconds apart
-        await page.goto('https://sabarimalaonline.org/#/darshan');
+    
+async function loginAndOpenBookingPage(page, remaining) {
+    await waitLoginTurn();
 
-        let needLogin = false;
-        try {
-            await page.waitForSelector('#email', { state: 'visible', timeout: 6000 });
-            needLogin = true;
-        } catch (e) {
-            needLogin = false;
-        }
+    await page.goto('https://sabarimalaonline.org/#/darshan', {
+        waitUntil: 'domcontentloaded'
+    });
 
-        if (needLogin) {
-            await page.fill('#email', USERNAME);
-            await page.fill('#password', PASSWORD);
-            await Promise.all([
-                page.waitForURL('**/home', { timeout: ACTION_TIMEOUT_MS }),
-                page.click('#regi_continue')
-            ]);
-            console.log('Login attempt successful.');
-        } else {
-            console.log('Already logged in.');
-        }
+    const emailInput = page.locator('#email');
+    const passwordInput = page.locator('#password');
+    const loginButton = page.locator('#regi_continue');
 
-        if (!page.url().includes('/darshan')) {
-            await page.waitForSelector('#container', { state: 'visible', timeout: ACTION_TIMEOUT_MS });
-            await Promise.all([
-                page.waitForURL('**/darshan', { timeout: ACTION_TIMEOUT_MS }),
-                page.click('#container')
-            ]);
-        }
-        console.log('Navigated to Virtual-Q booking page.');
+    let needLogin = false;
 
-        // Wishlist check: if an item is there and its slot is still available, finish that booking
-        // (click Proceed). Otherwise clear it and carry on with the normal flow.
-        const resumedRows = await clearWishlistIfPresent(page, () => resumeFromWishlistIfSlotAvailable(page, remaining));
-        if (resumedRows) return resumedRows;
-
-        await page.waitForSelector(ROUTE_SELECTOR, { state: 'visible', timeout: ACTION_TIMEOUT_MS });
-        console.log('Booking page elements are stable. Starting checks.');
+    try {
+        await emailInput.waitFor({
+            state: 'visible',
+            timeout: 10000
+        });
+        needLogin = true;
+    } catch (e) {
+        needLogin = false;
     }
+
+    if (needLogin) {
+        console.log('Login form detected. Entering credentials...');
+
+        // Fill fields using Playwright. This triggers normal input events.
+        await emailInput.fill(USERNAME);
+        await passwordInput.fill(PASSWORD);
+
+        console.log('Credentials entered. Waiting for Login button...');
+
+        // Wait until the website enables the Login button.
+        await page.waitForFunction(() => {
+            const button = document.querySelector('#regi_continue');
+            return button &&
+                   !button.disabled &&
+                   button.getAttribute('aria-disabled') !== 'true';
+        }, { timeout: 15000 });
+
+        console.log('Login button enabled. Clicking Login...');
+
+        await Promise.all([
+            page.waitForURL('**/home', {
+                timeout: ACTION_TIMEOUT_MS
+            }),
+            loginButton.click()
+        ]);
+
+        console.log('Login navigation completed.');
+
+    } else {
+        console.log('Login form not displayed. Checking existing session...');
+    }
+
+    if (!page.url().includes('/darshan')) {
+        await page.waitForSelector('#container', {
+            state: 'visible',
+            timeout: ACTION_TIMEOUT_MS
+        });
+
+        await Promise.all([
+            page.waitForURL('**/darshan', {
+                timeout: ACTION_TIMEOUT_MS
+            }),
+            page.click('#container')
+        ]);
+    }
+
+    console.log('Navigated to Virtual-Q booking page.');
+
+    const resumedRows = await clearWishlistIfPresent(
+        page,
+        () => resumeFromWishlistIfSlotAvailable(page, remaining)
+    );
+
+    if (resumedRows) return resumedRows;
+
+    await page.waitForSelector(ROUTE_SELECTOR, {
+        state: 'visible',
+        timeout: ACTION_TIMEOUT_MS
+    });
+
+    console.log('Booking page elements are stable. Starting checks.');
+}
 
     // --- Resume from an existing wishlist item ---
     // After login: if the wishlist already holds an item AND its slot is still available
