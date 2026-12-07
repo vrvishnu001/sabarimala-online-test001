@@ -901,91 +901,110 @@ function createBot(botId) {
      */
     
 async function loginAndOpenBookingPage(page, remaining) {
-    await waitLoginTurn();
+        await waitLoginTurn(); // other bots log in one at a time, a few seconds apart
 
-    await page.goto('https://sabarimalaonline.org/#/login', {
-        waitUntil: 'domcontentloaded'
-    });
+        const LOGIN_URL = 'https://sabarimalaonline.org/#/login';
+        const DARSHAN_URL = 'https://sabarimalaonline.org/#/darshan';
+        const LOGIN_WAIT_MS = Math.max(ACTION_TIMEOUT_MS, 15000);
+        const NAV_WAIT_MS = Math.max(ACTION_TIMEOUT_MS, 15000);
 
-    const emailInput = page.locator('#email');
-    const passwordInput = page.locator('#password');
-    const loginButton = page.locator('#regi_continue');
+        const logPageSnapshot = async (tag) => {
+            try {
+                const url = page.url();
+                const title = await page.title().catch(() => '');
+                const bodyText = await page.locator('body').innerText({ timeout: 2500 })
+                    .then((t) => t.replace(/\s+/g, ' ').trim().slice(0, 220))
+                    .catch(() => '');
+                console.log(`   [${tag}] url=${url} | title="${title}" | text="${bodyText || 'BLANK/EMPTY'}"`);
+                console.log(`   [${tag}] recent requests: ${slotApiDiagnostics.slice(-6).join(' | ') || 'none'}`);
+            } catch (e) {
+                console.log(`   [${tag}] could not read page state: ${e.message.split('\n')[0]}`);
+            }
+        };
 
-    let needLogin = false;
+        // Start on #/login so Angular mounts the login form reliably instead of getting stuck on a guarded route.
+        try {
+            await page.goto(LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: NAV_WAIT_MS });
+        } catch (e) {
+            await logPageSnapshot('goto #/login failed');
+            throw e;
+        }
 
-    try {
-        await emailInput.waitFor({
-            state: 'visible',
-            timeout: 10000
-        });
-        needLogin = true;
-    } catch (e) {
-        needLogin = false;
+        // Wait briefly for either the login form (#email) or an already-authenticated session (#container / #wishlist-box / route select).
+        let needLogin = false;
+        try {
+            await page.waitForSelector('#email', { state: 'visible', timeout: LOGIN_WAIT_MS });
+            needLogin = true;
+        } catch (e) {
+            const alreadyInApp = await Promise.race([
+                page.locator('#container').first().waitFor({ state: 'visible', timeout: 3000 }).then(() => true).catch(() => false),
+                page.locator('#wishlist-box').first().waitFor({ state: 'attached', timeout: 3000 }).then(() => true).catch(() => false),
+                page.locator(ROUTE_SELECTOR).first().waitFor({ state: 'visible', timeout: 3000 }).then(() => true).catch(() => false),
+            ]);
+            if (!alreadyInApp) {
+                await logPageSnapshot('login form not shown');
+                throw new Error(`Login form (#email) did not appear within ${LOGIN_WAIT_MS / 1000}s and no active session UI was found.`);
+            }
+            needLogin = false;
+        }
+
+        if (needLogin) {
+            if (!USERNAME || !PASSWORD) {
+                throw new Error('USERNAME or PASSWORD is empty; cannot submit login form.');
+            }
+            await page.fill('#email', USERNAME);
+            await page.fill('#password', PASSWORD);
+
+            const submitBtn = page.locator('#regi_continue').first();
+            await submitBtn.waitFor({ state: 'visible', timeout: ACTION_TIMEOUT_MS });
+            for (let w = 0; w < 15 && (await submitBtn.isDisabled().catch(() => false)); w++) {
+                await page.waitForTimeout(200);
+            }
+            if (await submitBtn.isDisabled().catch(() => false)) {
+                await logPageSnapshot('login button disabled');
+                throw new Error('Login button (#regi_continue) stayed disabled after filling credentials.');
+            }
+
+            await Promise.all([
+                page.waitForURL((u) => !u.toString().includes('#/login'), { timeout: NAV_WAIT_MS }),
+                submitBtn.click({ timeout: ACTION_TIMEOUT_MS }),
+            ]);
+            console.log('Login attempt successful.');
+        } else {
+            console.log('Already logged in.');
+        }
+
+        if (!page.url().includes('/darshan')) {
+            const container = page.locator('#container').first();
+            const hasContainer = await container.waitFor({ state: 'visible', timeout: NAV_WAIT_MS })
+                .then(() => true)
+                .catch(() => false);
+
+            if (hasContainer) {
+                await Promise.all([
+                    page.waitForURL('**/darshan', { timeout: NAV_WAIT_MS }),
+                    container.click({ timeout: ACTION_TIMEOUT_MS }),
+                ]);
+            } else {
+                console.log('ℹ️ #container not visible; navigating directly to #/darshan...');
+                await page.goto(DARSHAN_URL, { waitUntil: 'domcontentloaded', timeout: NAV_WAIT_MS });
+            }
+        }
+        console.log('Navigated to Virtual-Q booking page.');
+
+        // Wishlist check: if an item is there and its slot is still available, finish that booking
+        // (click Proceed). Otherwise clear it and carry on with the normal flow.
+        const resumedRows = await clearWishlistIfPresent(page, () => resumeFromWishlistIfSlotAvailable(page, remaining));
+        if (resumedRows) return resumedRows;
+
+        try {
+            await page.waitForSelector(ROUTE_SELECTOR, { state: 'visible', timeout: NAV_WAIT_MS });
+        } catch (e) {
+            await logPageSnapshot('route selector timeout');
+            throw e;
+        }
+        console.log('Booking page elements are stable. Starting checks.');
     }
-
-    if (needLogin) {
-        console.log('Login form detected. Entering credentials...');
-
-        // Fill fields using Playwright. This triggers normal input events.
-        await emailInput.fill(USERNAME);
-        await passwordInput.fill(PASSWORD);
-
-        console.log('Credentials entered. Waiting for Login button...');
-
-        // Wait until the website enables the Login button.
-        await page.waitForFunction(() => {
-            const button = document.querySelector('#regi_continue');
-            return button &&
-                   !button.disabled &&
-                   button.getAttribute('aria-disabled') !== 'true';
-        }, { timeout: 15000 });
-
-        console.log('Login button enabled. Clicking Login...');
-
-        await Promise.all([
-            page.waitForURL('**/home', {
-                timeout: ACTION_TIMEOUT_MS
-            }),
-            loginButton.click()
-        ]);
-
-        console.log('Login navigation completed.');
-
-    } else {
-        console.log('Login form not displayed. Checking existing session...');
-    }
-
-    if (!page.url().includes('/darshan')) {
-        await page.waitForSelector('#container', {
-            state: 'visible',
-            timeout: ACTION_TIMEOUT_MS
-        });
-
-        await Promise.all([
-            page.waitForURL('**/darshan', {
-                timeout: ACTION_TIMEOUT_MS
-            }),
-            page.click('#container')
-        ]);
-    }
-
-    console.log('Navigated to Virtual-Q booking page.');
-
-    const resumedRows = await clearWishlistIfPresent(
-        page,
-        () => resumeFromWishlistIfSlotAvailable(page, remaining)
-    );
-
-    if (resumedRows) return resumedRows;
-
-    await page.waitForSelector(ROUTE_SELECTOR, {
-        state: 'visible',
-        timeout: ACTION_TIMEOUT_MS
-    });
-
-    console.log('Booking page elements are stable. Starting checks.');
-}
-
     // --- Resume from an existing wishlist item ---
     // After login: if the wishlist already holds an item AND its slot is still available
     // (the red #slotMsg text beside "Virtual-Q" is blank), click the wishlist's "Proceed" and finish the
