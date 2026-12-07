@@ -24,45 +24,39 @@ function pruneDebugFolder(keep) {
 //  1. ONE shared Chromium for ALL bots. Every bot session is an isolated browser CONTEXT inside it
 //     (own cookies / storage / login = exactly like a brand-new browser), so extra bots do not start
 //     extra Chrome processes ("spawn ... EAGAIN") and cost far less memory.
-//  2. LITE mode (default in headless): images and analytics trackers are not downloaded. When running
-//     in a visible window (HEADLESS=false) or LITE_MODE=0, images stay enabled so security checks render.
+//  2. LITE mode (default): images and analytics trackers are not downloaded. The booking flow does not
+//     need them, and they are a large part of a page's memory. Set LITE_MODE=0 to turn this off.
 //  3. MEMORY GUARD: a new browser session only starts while there is free memory and a free slot.
 //     Extra bots wait in line (and say so in their console) instead of getting the whole server
 //     killed by the operating system for running out of memory. A session holds its slot only
 //     while it is open, so bots that are waiting out a cool-down use no memory.
 //  4. STAGGERED starts: sessions open ~1 s apart, so 10 bots starting together do not spike memory/CPU.
 //
-// Tune with environment variables:  MAX_BROWSER_SESSIONS, MIN_FREE_MB, OPEN_GAP_MS, LITE_MODE, WAF_MANUAL_WAIT_MS
+// Tune with environment variables:  MAX_BROWSER_SESSIONS, MIN_FREE_MB, OPEN_GAP_MS, LITE_MODE
 // ---------------------------------------------------------------------------------------------
 const LITE_MODE = process.env.LITE_MODE !== '0';
-const WAF_MANUAL_WAIT_MS = Number(process.env.WAF_MANUAL_WAIT_MS) || 180000; // 3 minutes for manual WAF verification
-
-function buildBrowserArgs(headless) {
-    // Keep images enabled when running in a visible window so AWS WAF challenges render properly
-    const disableImages = LITE_MODE && headless;
-    return [
-        '--disable-dev-shm-usage',   // Docker/Railway have a tiny /dev/shm; use normal temp files instead
-        '--disable-gpu',
-        '--disable-software-rasterizer',
-        '--disable-extensions',
-        '--disable-background-networking',
-        '--disable-component-update',
-        '--disable-sync',
-        '--disable-translate',
-        '--disable-default-apps',
-        '--disable-breakpad',
-        '--no-first-run',
-        '--mute-audio',
-        '--metrics-recording-only',
-        ...(process.env.LOW_MEM_FLAGS === '0' ? ['--disable-features=IsolateOrigins,site-per-process'] : []),
-        ...(disableImages ? ['--blink-settings=imagesEnabled=false'] : []),
-        ...(process.env.LOW_MEM_FLAGS !== '0' ? [
-            '--enable-low-end-device-mode',
-            '--js-flags=--max-old-space-size=160',
-            '--disable-features=IsolateOrigins,site-per-process,BackForwardCache,TranslateUI,AutofillServerCommunication',
-        ] : []),
-    ];
-}
+const LEAN_BROWSER_ARGS = [
+    '--disable-dev-shm-usage',   // Docker/Railway have a tiny /dev/shm; use normal temp files instead
+    '--disable-gpu',
+    '--disable-software-rasterizer',
+    '--disable-extensions',
+    '--disable-background-networking',
+    '--disable-component-update',
+    '--disable-sync',
+    '--disable-translate',
+    '--disable-default-apps',
+    '--disable-breakpad',
+    '--no-first-run',
+    '--mute-audio',
+    '--metrics-recording-only',
+    ...(process.env.LOW_MEM_FLAGS === '0' ? ['--disable-features=IsolateOrigins,site-per-process'] : []), // fewer renderer processes
+    ...(LITE_MODE ? ['--blink-settings=imagesEnabled=false'] : []),
+    ...(process.env.LOW_MEM_FLAGS !== '0' ? [
+        '--enable-low-end-device-mode',        // Chromium's own small-memory mode: smaller caches and buffers
+        '--js-flags=--max-old-space-size=160', // a page's JavaScript heap may not grow beyond 160 MB
+        '--disable-features=IsolateOrigins,site-per-process,BackForwardCache,TranslateUI,AutofillServerCommunication',
+    ] : []),
+];
 const ANALYTICS_RE = /(google-analytics|googletagmanager|doubleclick|facebook\.net|hotjar|clarity\.ms)/i;
 
 // ---- memory reading (works inside Docker/Railway: reads the container limit, not the host's RAM) ----
@@ -101,12 +95,14 @@ function memoryInfo() {
 }
 
 // ---- how many browser sessions may be open at once ----
-const BASE_MB = Number(process.env.BASE_MB) || 220;
-const SESSION_MB = Number(process.env.SESSION_MB) || 65;
+const BASE_MB = Number(process.env.BASE_MB) || 220;          // Node + the shared Chromium itself
+const SESSION_MB = Number(process.env.SESSION_MB) || 65;     // one open bot session (measured: 4 bots = about 500 MB)
 const MIN_FREE_MB = Number(process.env.MIN_FREE_MB) || 110;
+// The first GUARANTEED_SESSIONS bots NEVER wait in a queue (the memory check below is skipped for them).
+// Only bots beyond that wait for free memory. The safety valve (CRITICAL_FREE_MB) still protects the server.
 const GUARANTEED_SESSIONS = Number(process.env.GUARANTEED_SESSIONS) || 8;
 const MAX_SESSIONS = Number(process.env.MAX_BROWSER_SESSIONS)
-    || Math.max(GUARANTEED_SESSIONS, Math.min(30, Math.floor((memoryInfo().limitMB - BASE_MB) / SESSION_MB)));
+    || Math.max(GUARANTEED_SESSIONS, Math.min(30, Math.floor((memoryInfo().limitMB - BASE_MB) / SESSION_MB))); // never fewer than 8 bots at once
 let sessionsActive = 0;
 let sessionsWaiting = 0;
 
@@ -163,19 +159,22 @@ async function staggerOpen() {
 }
 
 // ---- the one shared Chromium ----
+// Chromium slowly grows over many hours. When every bot is idle (waiting out a cool-down) and the browser is
+// older than BROWSER_RECYCLE_MS, it is closed; the next session starts a fresh, small one.
 const BROWSER_RECYCLE_MS = (Number(process.env.BROWSER_RECYCLE_MIN) || 30) * 60 * 1000;
-const sharedBrowsers = new Map();
+const sharedBrowsers = new Map(); // "headless|chrome" -> { browser } or { launching }
 
 setInterval(() => {
     if (sessionsActive > 0 || sessionsWaiting > 0 || liveSessions.size > 0) return;
     for (const [key, e] of sharedBrowsers) {
         if (e.browser && Date.now() - e.startedAt > BROWSER_RECYCLE_MS) {
-            sharedBrowsers.delete(key);
+            sharedBrowsers.delete(key); // removed first, so the next session launches a new one
             e.browser.close().catch(() => {});
         }
     }
 }, 60000).unref();
 
+// Logins of all bots go through one line, a few seconds apart (a burst of simultaneous logins from one IP looks like an attack).
 const LOGIN_GAP_MS = Number(process.env.LOGIN_GAP_MS) || 2500;
 let lastLoginAt = 0;
 let loginLine = Promise.resolve();
@@ -196,12 +195,12 @@ async function getSharedBrowser(headless, useInstalledChrome) {
     if (entry && entry.launching) return entry.launching;
 
     const launching = (async () => {
-        const opts = { headless, args: buildBrowserArgs(headless) };
+        const opts = { headless, args: LEAN_BROWSER_ARGS };
         if (useInstalledChrome) opts.channel = 'chrome';
         const browser = await chromium.launch(opts);
         browser.on('disconnected', () => {
             const cur = sharedBrowsers.get(key);
-            if (cur && cur.browser === browser) sharedBrowsers.delete(key);
+            if (cur && cur.browser === browser) sharedBrowsers.delete(key); // crashed: the next session relaunches it
         });
         sharedBrowsers.set(key, { browser, startedAt: Date.now() });
         return browser;
@@ -222,16 +221,18 @@ function createBot(botId) {
         error: (...a) => LOG(a.map(x => (x && x.message) || x).join(' ')),
     };
     let STOPPED = false;
-    let killedForMemory = '';
-    let activeContext = null;
+    let killedForMemory = ''; // set when the memory safety valve closed this bot's session
+    let activeContext = null; // this bot's current browser context (its own session inside the shared Chromium)
 
+    // ---- Live booking progress (shown at the top of the console in the UI) ----
+    // One entry per pilgrim row: status = 'pending' | 'booking' | 'booked'.
     let progressFn = () => {};
     let progress = { items: [], step: '', round: 0, session: 0 };
-    let lastDate = '';
-    let lastSlot = '';
+    let lastDate = '';   // date picked in the current round, e.g. "Nov 24 2026"
+    let lastSlot = '';   // slot picked in the current round, e.g. "05:00 - 06:00"
     const emitProgress = () => { try { progressFn(JSON.parse(JSON.stringify(progress))); } catch (e) { /* never break the bot */ } };
     const setStep = (text) => { progress.step = text; emitProgress(); };
-
+    // One-line status printed INTO the console log, so it is visible even if the page has no status panel.
     const logSummary = () => {
         const items = progress.items;
         if (!items.length) return;
@@ -247,7 +248,8 @@ function createBot(botId) {
             (items.some((i) => i.skipped && i.status !== 'booked') ? ` | Skipped (retry later): ${items.filter((i) => i.skipped && i.status !== 'booked').map((i) => 'row ' + i.row + (i.note ? ` - site said: "${i.note.split('"')[1] || ''}"` : '')).join(', ')}` : '') +
             (lm ? ` | Last site message: "${lm.text}" -> ${lm.action}` : ''));
     };
-
+    // Remembers the last message the SITE showed (and what the bot did about it), per pilgrim and overall,
+    // so it is visible in the status panel at the top of the console.
     const noteSiteMessage = (kind, text, rows, action) => {
         const at = new Date().toISOString();
         progress.lastMessage = { kind, text, action, at, rows };
@@ -261,21 +263,24 @@ function createBot(botId) {
         for (const it of progress.items) {
             if (rows.includes(it.row)) {
                 Object.assign(it, { status }, extra || {});
-                if (status !== 'pending' && !(extra && 'note' in extra)) it.note = '';
+                if (status !== 'pending' && !(extra && 'note' in extra)) it.note = ''; // moving on: the old message no longer applies
             }
         }
         emitProgress();
         logSummary();
     };
     let slotApiDiagnostics = [];
-    let cartCalls = [];
-    let wishlistExpected = false;
+    let cartCalls = [];          // this session's cart / wishlist API calls: { path, status, body } (what the site really answered)
+    let wishlistExpected = false; // an Add to Wishlist was accepted and the item has not been booked/cleared yet
     let wishlistExpectTries = 0;
-    const FRESH_START_TRIES = 3;
-    const FRESH_START_WAIT_MS = 10000;
-    let wishlistAddOk = 0;
-    let wishlistTouched = false;
+    const FRESH_START_TRIES = 3;       // how many fresh starts (after a pause) are tried when the expected item is not shown
+    const FRESH_START_WAIT_MS = 10000; // the pause before such a fresh start
+    let wishlistAddOk = 0;       // number of accepted "Add to Wishlist" calls in this bot's life
+    let wishlistTouched = false; // "Add to Wishlist" succeeded earlier: after a restart the wishlist is checked MORE patiently
 
+    // Set these as environment variables, or replace the placeholders below.
+    //   Windows (cmd):        set SABARI_USER=xxxx && set SABARI_PASS=xxxx && node uthai.js
+    //   Windows (PowerShell): $env:SABARI_USER="xxxx"; $env:SABARI_PASS="xxxx"; node uthai.js
     let USERNAME = process.env.SABARI_USER || '';
     let PASSWORD = process.env.SABARI_PASS || '';
 
@@ -283,15 +288,32 @@ function createBot(botId) {
     // --- 1. CONFIGURATION CONSTANTS ---
     // -------------------------------------------------------------------------
 
+    // Dates to check (use 3-letter month format: Jan, Feb, Mar, Apr, May, Jun, Jul, Aug, Sep, Oct, Nov, Dec)
+    // Put your most preferred date FIRST. The first one found available is selected.
     let TARGET_DATES = [
         { label: 'Nov 24', day: '24', month: 'Nov', year: '2026' },
         { label: 'Dec 17', day: '17', month: 'Dec', year: '2026' },
+        // { label: 'Jan 14', day: '14', month: 'Jan', year: '2027' },
     ];
 
-    let PILGRIM_ROWS = [2, 3, 4, 5];
-    let DEFAULT_NOMINEE = { name: 'Example Nominee', age: '30', relation: 'Father' };
-    let NOMINEE_OVERRIDES = {};
+    // Pilgrim rows to tick on the pilgrim selection page (row numbers, starting from 1).
+    // Example: [1, 3] selects the 1st and 3rd pilgrim rows.
+    let PILGRIM_ROWS = [2,3,4,5];
 
+    // Nominee details. The site has one nominee row per selected pilgrim, and this
+    // SAME nominee is filled in EVERY row (2, 3, 4, 5 pilgrims... any count).
+    //   name:     letters and spaces only, max 32 characters
+    //   age:      digits only, max 3 digits
+    //   relation: Father, Mother, Son, Daughter, Brother, Sister, Spouse
+    let DEFAULT_NOMINEE = { name: 'Example Nominee', age: '30', relation: 'Father' };
+
+    // Optional: use a different nominee for a specific pilgrim row (row number starts at 1).
+    // Rows not listed here use DEFAULT_NOMINEE.
+    let NOMINEE_OVERRIDES = {
+        // 2: { name: 'Kumar', age: '28', relation: 'Brother' },
+    };
+
+    // Relation name -> dropdown option value on the site
     const RELATION_VALUES = {
         father: '1',
         mother: '2',
@@ -302,36 +324,79 @@ function createBot(botId) {
         spouse: '11',
     };
 
+    // The specific Route option value for "Pamba - Marakkoottam - 4 Kms"
     let ROUTE_VALUE = '1';
     const ROUTE_SELECTOR = 'select[name="reportingPlace"]';
+
+    // Selector for any available time slot div (used to check if slots loaded)
     const AVAILABLE_SLOT_SELECTOR = 'div.slot-dar-5:has-text("Availability:")';
+
+    // Selector for the clickable parent element of the time slot
     const TIME_SLOT_CLICK_PARENT = '.slot-media:has(.slot-dar-5:has-text("Availability:"))';
 
+    // Slot selection mode:
+    //   1 = AUTO       -> script picks the slot itself (first slot that fits all pilgrims,
+    //                     otherwise the slot with the most seats).
+    //   0 = PARTICULAR -> script picks only from SLOT_PREFERENCES below.
     let AUTO_SLOT_SELECTION = 1;
-    let SLOT_PREFERENCES = ['05:00 - 06:00'];
+
+    // Used only when AUTO_SLOT_SELECTION = 0. Write the time exactly as the site shows it.
+    // Put your most preferred slot FIRST; the first one that has seats is selected.
+    // If none of them has seats, the round restarts (it will NOT fall back to another slot).
+    let SLOT_PREFERENCES = [
+        '05:00 - 06:00',
+        // '10:00 - 11:00',
+        // '11:00 - 12:00',
+    ];
 
     const MONTH_NAMES = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
 
+    // --- Timeout settings ---
+    // Every click / fill / wait / navigation gives up after this many ms (Playwright's default is 30000).
     const ACTION_TIMEOUT_MS = 10000;
+    // Only two waits stay longer, because the site can be slow there: the slot cards
+    // loading after the route is picked, and the payment page loading after "Proceed".
     const SLOW_WAIT_MS = 30000;
 
+    // --- Never-stop retry settings ---
+    // If a round fails (no slot, page error, booking not confirmed...), the whole flow restarts
+    // from the first step (the wishlist is cleared again) and the same pilgrims are retried.
+    //   * MAX_RETRIES retries (default 5), RETRY_DELAY_MS apart, reuse the same browser.
+    //   * If the retries are used up, the browser is closed, the bot waits COOLDOWN_MS
+    //     (default 1 minute) and then starts again from a FRESH browser and a fresh LOGIN.
+    //   * The bot NEVER gives up. It ends only when every pilgrim is booked, or you press Stop.
     let MAX_RETRIES = 5;
     let RETRY_DELAY_MS = 5000;
     let COOLDOWN_MS = 60000;
 
+    // Wishlist check: how long to wait for the "Clear Wishlist" button before the wishlist is
+    // judged empty. If WISHLIST_DOUBLE_CHECK is true, the page is reloaded ONCE and checked again
+    // before trusting "empty" (costs a few seconds per round; set to false to skip it).
     const WISHLIST_WAIT_MS = 3000;
-    const WISHLIST_RELOADS = 2;
-    const WISHLIST_DOUBLE_CHECK = false;
+    const WISHLIST_RELOADS = 2;          // the page is reloaded and checked again this many times before the wishlist is called empty
+    const WISHLIST_DOUBLE_CHECK = false; // fresh browser every attempt, so no extra reload is needed
 
+    // How many times to click "Add to Wishlist" if the Proceed popup does not appear.
     const ADD_TO_WISHLIST_ATTEMPTS = 3;
+    // The site books at most 5 pilgrims at a time ("Others (Upto 5 Pilgrims)"). With more pilgrims than that, each round
+    // books up to 5 (or fewer if the slot has fewer seats) and the next round takes the next ones.
     const MAX_PILGRIMS_PER_BOOKING = 5;
 
-    const FEEDBACK_WAIT_MS = 60000;
+    // --- Booking success check ---
+    // A round counts as BOOKED ONLY when the "Booking Confirmation" popup appears after the final
+    // "Proceed" and it says the transaction is successful, e.g.:
+    //   <div class="feedback_form"> Booking Confirmation ... Your transaction is successful with
+    //   Transaction ID:1928712499 ... Please rate Us ... <button id="regi_continue"> OK </button>
+    // If a popup appears but does NOT say that, or nothing appears, the round FAILED and the whole
+    // flow restarts from a fresh browser and a fresh login.
+    const FEEDBACK_WAIT_MS = 60000; // how long to wait for the popup after the final "Proceed"
     const CONFIRM_POPUP_SELECTOR = '.feedback_form';
     const CONFIRM_OK_SELECTOR = '.feedback_form button#regi_continue, .feedback_form button.btn-addto-pop';
     const CONFIRM_SUCCESS_REGEX = /transaction is successful|transaction id\s*:?\s*\d+/i;
-    let lastTransactionId = '';
+    let lastTransactionId = ''; // Transaction ID read from the popup of the latest confirmed booking
 
+    // Remembers who each pilgrim row is (by its text), so after some pilgrims are booked
+    // and the list changes, the remaining ones are still found correctly.
     const pilgrimIdentity = {};
 
     // -------------------------------------------------------------------------
@@ -340,6 +405,7 @@ function createBot(botId) {
 
     const hostOf = (url) => { try { return new URL(url).hostname || 'unknown host'; } catch (e) { return 'unknown host'; } };
 
+    /** Waits ms milliseconds but returns early if Stop is pressed. */
     async function sleep(ms) {
         const end = Date.now() + ms;
         while (!STOPPED && Date.now() < end) {
@@ -347,52 +413,49 @@ function createBot(botId) {
         }
     }
 
+    // ---- request diagnostics (the "Slot API activity" / "recent requests" lines in the log) ----
+    // IMPORTANT: Playwright keeps one object in Node's memory for EVERY request it reports to a
+    // listener, until the browser context is closed. The date-waiting loop reloads the page every
+    // ~7 s for hours, so permanent 'response'/'requestfailed' listeners made Node grow by ~100 MB per
+    // bot per 40 minutes and eventually crashed the whole server. So the listeners are ON only during the
+    // short phases that use them (login, route/slot, checkout) and OFF during the date loop.
     let diagListeners = null;
     const apiNote = (method, url, status) => {
         let where = hostOf(url);
         try {
             const u = new URL(url);
-            if (status === 'failed' || status >= 400 || /wish|cart|awswaf/i.test(u.hostname + u.pathname)) {
-                where = u.hostname + u.pathname;
-            }
+            // Keep the path for failures and for wishlist calls, so the log shows exactly what failed.
+            if (status === 'failed' || status >= 400 || /wish|cart/i.test(u.pathname)) where = u.hostname + u.pathname;
         } catch (e) { /* keep host only */ }
-        if (/addToWishlist/i.test(url) && String(status).startsWith('2')) {
-            wishlistTouched = true;
-            wishlistAddOk++;
-            wishlistExpected = true;
-            wishlistExpectTries = 0;
-        }
+        if (/addToWishlist/i.test(url) && String(status).startsWith('2')) { wishlistTouched = true; wishlistAddOk++; wishlistExpected = true; wishlistExpectTries = 0; } // an item may now sit in the wishlist
         slotApiDiagnostics.push(`${method} ${where} ${status}`);
         if (slotApiDiagnostics.length > 30) slotApiDiagnostics.shift();
     };
-
     function diagOn(page) {
         if (diagListeners) return;
         const onResponse = (response) => {
             const request = response.request();
-            const rType = request.resourceType();
-            if (rType !== 'xhr' && rType !== 'fetch' && rType !== 'document') return;
+            if (request.resourceType() !== 'xhr' && request.resourceType() !== 'fetch') return;
             apiNote(request.method(), response.url(), response.status());
             if (/tofcart|wishlist|cart/i.test(response.url())) {
-                let p = response.url();
-                try { p = new URL(response.url()).pathname; } catch (e) { /* keep */ }
-                const entry = { path: p, status: response.status(), body: '' };
+                let path = response.url();
+                try { path = new URL(response.url()).pathname; } catch (e) { /* keep */ }
+                const entry = { path, status: response.status(), body: '' };
                 cartCalls.push(entry);
                 if (cartCalls.length > 8) cartCalls.shift();
                 response.text().then((t) => {
-                    try { const j = JSON.parse(t); if (j && typeof j.cartId === 'number') entry.cartId = j.cartId; } catch (e) { /* ignore */ }
+                    try { const j = JSON.parse(t); if (j && typeof j.cartId === 'number') entry.cartId = j.cartId; } catch (e) { /* not JSON (e.g. an HTML 403 page) */ }
                     entry.body = t.replace(/\s+/g, ' ').slice(0, 300);
                 }).catch(() => {});
             }
         };
         const onFailed = (request) => {
-            const rType = request.resourceType();
-            if (rType !== 'xhr' && rType !== 'fetch' && rType !== 'document') return;
+            if (request.resourceType() !== 'xhr' && request.resourceType() !== 'fetch') return;
             apiNote(request.method(), request.url(), 'failed');
             if (/tofcart|wishlist|cart/i.test(request.url())) {
-                let p = request.url();
-                try { p = new URL(request.url()).pathname; } catch (e) { /* keep */ }
-                cartCalls.push({ path: p, status: 'failed', body: '' });
+                let path = request.url();
+                try { path = new URL(request.url()).pathname; } catch (e) { /* keep */ }
+                cartCalls.push({ path, status: 'failed', body: '' });
                 if (cartCalls.length > 8) cartCalls.shift();
             }
         };
@@ -400,7 +463,6 @@ function createBot(botId) {
         page.on('requestfailed', onFailed);
         diagListeners = { page, onResponse, onFailed };
     }
-
     function diagOff() {
         if (!diagListeners) return;
         const { page, onResponse, onFailed } = diagListeners;
@@ -409,60 +471,16 @@ function createBot(botId) {
         diagListeners = null;
     }
 
-    /** Detects AWS WAF human-verification / challenge screens on the current page. */
-    async function isWafChallengeVisible(page) {
-        try {
-            const title = (await page.title().catch(() => '')).toLowerCase();
-            if (title.includes('confirm you are human') || title.includes('waf')) return true;
-            const text = (await page.locator('body').innerText({ timeout: 1500 }).catch(() => '')).toLowerCase();
-            return text.includes("let's confirm you are human") || text.includes('complete the security check before continuing');
-        } catch (e) {
-            return false;
-        }
-    }
-
     /**
-     * Waits up to `maxWaitMs` for the user to manually complete the AWS WAF challenge in a visible browser.
-     * Returns true once `#email` or an active booking view appears; false if still challenged when time runs out.
+     * Opens a brand-new, fully isolated browser session (own cookies / storage, so the next step is a
+     * fresh login) inside the shared Chromium.
      */
-    async function waitForManualWafClearance(page, maxWaitMs) {
-        const deadline = Date.now() + maxWaitMs;
-        let lastNoticeAt = 0;
-        console.log(`🛑 AWS WAF human verification ("Let's confirm you are human") is shown.`);
-        if (HEADLESS) {
-            console.log(`⚠️ Bot is currently running in HEADLESS mode. Turn off Headless (HEADLESS=false) so a visible browser opens and you can complete the security check manually.`);
-        } else {
-            console.log(`👉 Please complete the security check ("Begin" -> solve puzzle) in the open browser window. Waiting up to ${Math.round(maxWaitMs / 1000)}s...`);
-        }
-        setStep('Waiting for manual AWS WAF verification in browser');
-
-        while (Date.now() < deadline) {
-            if (STOPPED) throw new Error('Stopped');
-
-            const ready = await Promise.race([
-                page.locator('#email').first().waitFor({ state: 'visible', timeout: 800 }).then(() => true).catch(() => false),
-                page.locator('#container').first().waitFor({ state: 'visible', timeout: 800 }).then(() => true).catch(() => false),
-                page.locator('#wishlist-box').first().waitFor({ state: 'attached', timeout: 800 }).then(() => true).catch(() => false),
-                page.locator(ROUTE_SELECTOR).first().waitFor({ state: 'visible', timeout: 800 }).then(() => true).catch(() => false),
-            ]);
-            if (ready && !(await isWafChallengeVisible(page))) {
-                console.log('✅ AWS WAF check cleared. Continuing...');
-                return true;
-            }
-
-            if (Date.now() - lastNoticeAt >= 15000) {
-                lastNoticeAt = Date.now();
-                const remSec = Math.max(0, Math.round((deadline - Date.now()) / 1000));
-                console.log(`⏳ Still waiting for AWS WAF verification to finish (${remSec}s remaining)...`);
-            }
-            await page.waitForTimeout(1000);
-        }
-        return false;
-    }
-
     async function openSession() {
-        cartCalls = [];
-        diagListeners = null;
+        cartCalls = []; // a new browser session: only its own cart/wishlist answers count
+        diagListeners = null; // the old page is gone: the new page needs its OWN request listeners
+        // Browser choice:
+        //  * "Use my installed Google Chrome" ticked -> your real Chrome (same as the original test.js).
+        //  * otherwise Playwright's own Chromium.
         await staggerOpen();
         const browser = await getSharedBrowser(HEADLESS, USE_INSTALLED_CHROME);
         if (STOPPED) throw new Error('Stopped');
@@ -471,15 +489,16 @@ function createBot(botId) {
         let page;
         let liveSession = null;
         try {
+            // Same browser identity as the old, working bot: a fixed Windows Chrome user agent.
+            // (This also avoids the "HeadlessChrome" name that makes the site load a blank page.)
             context = await browser.newContext({
                 viewport: { width: 1366, height: 850 },
                 userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-                serviceWorkers: 'block',
-                reducedMotion: 'reduce',
+                serviceWorkers: 'block',   // no background service worker (saves memory)
+                reducedMotion: 'reduce',   // fewer animation frames to render
                 acceptDownloads: false,
             });
-            // Only block analytics trackers in headless mode so visible WAF challenges have full assets
-            if (LITE_MODE && HEADLESS) await context.route(ANALYTICS_RE, (route) => route.abort());
+            if (LITE_MODE) await context.route(ANALYTICS_RE, (route) => route.abort()); // trackers are not needed
             activeContext = context;
             page = await context.newPage();
             liveSession = {
@@ -493,35 +512,40 @@ function createBot(botId) {
             liveSessions.add(liveSession);
         } catch (e) {
             if (liveSession) liveSessions.delete(liveSession);
-            if (context) await context.close().catch(() => {});
+            if (context) await context.close().catch(() => {}); // never leave a session open if setup fails
             activeContext = null;
             throw e;
         }
 
+        // All actions and navigations time out after ACTION_TIMEOUT_MS instead of 30 s.
         page.setDefaultTimeout(ACTION_TIMEOUT_MS);
         page.setDefaultNavigationTimeout(ACTION_TIMEOUT_MS);
 
-        diagOn(page);
+        diagOn(page); // request diagnostics (switched OFF during the long date-waiting loop, see selectDateOnly)
         page.on('pageerror', (error) => console.error(`Browser page error: ${error.message}`));
 
         return { context, page, liveSession };
     }
 
     async function runBookingBot() {
-        let remaining = [...PILGRIM_ROWS];
+        let remaining = [...PILGRIM_ROWS]; // pilgrim rows still NOT confirmed booked
         for (const k of Object.keys(pilgrimIdentity)) delete pilgrimIdentity[k];
         progress = { items: PILGRIM_ROWS.map((row) => ({ row, status: 'pending' })), step: 'Starting', round: 0, session: 0 };
         emitProgress();
-        let failures = 0;
+        let failures = 0;   // failed attempts in a row (reset after a success or after the cool-down)
+        // Pilgrims the site refused with "You cannot make transaction until you avail previous booking".
+        // They are skipped while other pilgrims are still waiting, and tried again when those are done.
         let skipped = [];
-        let retryingSkipped = false;
-        let skippedGroup = [];
+        let retryingSkipped = false;        // true while the previously skipped pilgrims are being tried again
+        let skippedGroup = [];              // the pilgrims that were skipped, when this second phase started
+        // How many times each pilgrim's Photo ID was changed. Every time the blocked message comes back
+        // the Photo ID is changed again (new random Voter ID), up to MAX_EDITS_PER_PILGRIM times.
         const MAX_EDITS_PER_PILGRIM = 3;
         const editCounts = new Map();
         let forceCooldown = false;
-        let nextWaitMs = 0;
-        let pendingStreak = 0;
-        const PENDING_STREAK_MAX = 3;
+        let nextWaitMs = 0; // set by an error that wants a longer pause before the next fresh start
+        let pendingStreak = 0;              // the "pending booking / quota" message in a row
+        const PENDING_STREAK_MAX = 3;       // after this many in a row: restart from login instead of retrying here // true when only skipped pilgrims are left (wait before trying them again)
         const syncSkipped = () => {
             for (const it of progress.items) it.skipped = skipped.includes(it.row);
             emitProgress();
@@ -529,6 +553,7 @@ function createBot(botId) {
         let round = 0;
         let session = 0;
 
+        // Outer loop = one browser session per pass. It only ends when everyone is booked or Stop is pressed.
         while (remaining.length > 0 && !STOPPED) {
             session++;
             progress.session = session;
@@ -537,6 +562,7 @@ function createBot(botId) {
             let liveSessionRef = null;
             let releaseSlot = null;
             try {
+                // Memory guard: wait here if the server is full (other bots are using the memory).
                 releaseSlot = await acquireSessionSlot(() => STOPPED, ({ active, max, freeMB }) => {
                     console.log(`⏳ Waiting for a free browser slot (${active}/${max} in use, ${freeMB} MB free). This bot starts as soon as another bot closes its browser.`);
                     setStep(`Session ${session}: waiting for a free browser slot (${active}/${max} in use)`);
@@ -547,13 +573,15 @@ function createBot(botId) {
                 context = opened.context;
                 liveSessionRef = opened.liveSession;
                 const page = opened.page;
-                let nextFromDate = false;
+                let nextFromDate = false; // true -> next round skips login and starts at date selection
 
                 while (remaining.length > 0 && !STOPPED) {
                     round++;
                     progress.round = round;
                     lastDate = ''; lastSlot = '';
 
+                    // Pilgrims to book now = everyone not booked and not skipped. When only skipped
+                    // pilgrims are left, they are tried again.
                     let pending = remaining.filter((r) => !skipped.includes(r));
                     if (pending.length === 0 && skipped.length > 0) {
                         console.log(`\n🔄 All other pilgrims are done. Trying the skipped pilgrim(s) again: rows ${skipped.join(', ')}`);
@@ -569,6 +597,7 @@ function createBot(botId) {
                     logSummary();
 
                     try {
+                        // Returns rows only after the booking was CONFIRMED (see verifyBookingSuccess).
                         const fromDate = nextFromDate;
                         nextFromDate = false;
                         const bookedRows = await runOneRound(page, pending, fromDate);
@@ -577,6 +606,7 @@ function createBot(botId) {
                             throw new Error('No pilgrim could be booked in this round.');
                         }
 
+                        // Confirmed booked -> remove them from the remaining list.
                         remaining = remaining.filter((r) => !bookedRows.includes(r));
                         skipped = skipped.filter((r) => remaining.includes(r));
                         failures = 0;
@@ -592,16 +622,20 @@ function createBot(botId) {
                     } catch (err) {
                         if (STOPPED) break;
 
+                        // The memory safety valve closed this browser to keep the server alive: not a booking
+                        // failure, just open a new session (it waits for free memory first).
                         if (killedForMemory) {
                             console.log(`♻️ Browser session closed to free memory (${killedForMemory}). Starting a new session when memory is free.`);
                             killedForMemory = '';
                             break;
                         }
 
+                        // Site said "pending booking for the same slot / quota not available":
+                        // stay in this browser and retry from date selection (no new login).
                         if (err && err.restartFromDate) pendingStreak++; else pendingStreak = 0;
                         if (err && err.restartFromDate && pendingStreak >= PENDING_STREAK_MAX) {
                             console.log(`🔄 The same site message came ${pendingStreak} times in a row. Restarting from LOGIN with a fresh session instead of retrying the same page.`);
-                            pendingStreak = 0;
+                            pendingStreak = 0; // continue below as a normal failure (fresh browser + login)
                             err.restartFromDate = false;
                         }
                         if (err && err.restartFromDate) {
@@ -614,7 +648,13 @@ function createBot(botId) {
                             continue;
                         }
 
+                        // Site said "You cannot make transaction until you avail previous booking":
+                        // skip THESE pilgrims for now, carry on with the others, retry the skipped ones last.
+                        // The skipped pilgrims are blocked AGAIN: change their pilgrim details (Photo ID),
+                        // then restart from login and book them.
                         if (err && err.skipUser) {
+                            // Edit RIGHT AWAY on the first "previous booking" message (no skipping first): only the pilgrims
+                            // the site blocked in this attempt are edited, then booking restarts for them + everyone left.
                             const blockedNow = (err.rows && err.rows.length) ? err.rows : pending.slice(0, 1);
                             const toEdit = blockedNow.filter((r) => remaining.includes(r) && (editCounts.get(r) || 0) < MAX_EDITS_PER_PILGRIM);
                             if (toEdit.length > 0) {
@@ -623,7 +663,7 @@ function createBot(botId) {
                                 try {
                                     const res = await changePilgrimDetails(page, toEdit);
                                     res.edited.forEach((r) => editCounts.set(r, (editCounts.get(r) || 0) + 1));
-                                    res.failed.forEach((r) => editCounts.set(r, (editCounts.get(r) || 0) + 1));
+                                    res.failed.forEach((r) => editCounts.set(r, (editCounts.get(r) || 0) + 1)); // a failed edit also uses up one of the tries
                                     if (res.removed.length) {
                                         remaining = remaining.filter((r) => !res.removed.includes(r));
                                         setStatus(res.removed, 'removed', { note: 'No Edit button on the Pilgrim List (already booked). Removed from this booking.', slot: '', date: '' });
@@ -641,12 +681,14 @@ function createBot(botId) {
                                 syncSkipped();
                                 setStatus(remaining, 'pending', { slot: '', date: '' });
                                 logSummary();
-                                forceCooldown = false;
+                                forceCooldown = false; // no waiting: book straight away with the updated details
                                 setStep('Pilgrim details changed. Restarting from login to book them');
                                 console.log('🔁 Closing the browser and restarting from LOGIN to book these pilgrim(s)...');
                                 break;
                             }
+                            // every one of them already had its details changed the maximum number of times:
                             console.log(`ℹ️ These pilgrims already had their details changed ${MAX_EDITS_PER_PILGRIM} times and are still blocked. Not editing again; they stay skipped and are retried later.`);
+                            // fall through to the normal skip handling below
                         }
 
                         if (err && err.skipUser) {
@@ -669,12 +711,19 @@ function createBot(botId) {
 
                         failures++;
                         nextWaitMs = (err && err.coolDownMs) || 0;
+                        // Pilgrims that were "in progress" in this round go back to waiting.
                         setStatus(remaining, 'pending', { slot: '', date: '' });
                         if (err && err.skipUser) setStep(`Round ${round}: previous booking not availed. Restarting from login`);
                         setStep(`Round ${round} failed. Retrying from login...`);
                         console.error(`⚠️ Round ${round} failed: ${String(err && err.message || err).split('\n')[0]}`);
                         console.log(`Still not booked: rows ${remaining.join(', ')}`);
 
+                        // EVERY failure ends this browser session. The browser is closed in the
+                        // `finally` below (cookies, login, Angular form state are all thrown away)
+                        // and the next attempt opens a brand-new browser and logs in again.
+                        // Reusing the old page was the bug: goto('#/darshan') on a page that is
+                        // already on #/darshan does not reload it, so the old, half-filled form
+                        // (Select Route invalid) was reused.
                         if (failures <= MAX_RETRIES) {
                             console.log(`🔁 Retry ${failures}/${MAX_RETRIES} in ${Math.max(RETRY_DELAY_MS, nextWaitMs) / 1000}s: closing the browser, clearing the session, restarting from LOGIN...`);
                         }
@@ -682,6 +731,7 @@ function createBot(botId) {
                     }
                 }
             } catch (err) {
+                // Browser could not be launched / crashed outside a round. Count it like a failed attempt.
                 if (!STOPPED) {
                     failures++;
                     const why = String(err && err.message || err).split('\n')[0];
@@ -693,8 +743,8 @@ function createBot(botId) {
             } finally {
                 activeContext = null;
                 if (liveSessionRef) liveSessions.delete(liveSessionRef);
-                if (context) await context.close().catch(() => {});
-                if (releaseSlot) releaseSlot();
+                if (context) await context.close().catch(() => {}); // closes this session only (cookies/login gone)
+                if (releaseSlot) releaseSlot();                      // give the slot (and its memory) to a waiting bot
             }
 
             if (STOPPED || remaining.length === 0) break;
@@ -722,14 +772,25 @@ function createBot(botId) {
         }
     }
 
+    /**
+     * One full booking pass (login -> clear wishlist -> date -> route/slot -> pilgrims -> nominees -> checkout)
+     * for as many of the remaining pilgrims as the chosen slot has room for.
+     * Returns the list of pilgrim rows ONLY if the booking was confirmed; otherwise it throws.
+     */
     async function runOneRound(page, remaining, fromDate) {
         if (fromDate) {
+            // Same browser and same login: just reload the booking page and start at the date.
             console.log('--- RETRY FROM DATE SELECTION (same browser, no new login) ---');
             setStep(`Round ${progress.round}: reloading the page and selecting the date again`);
 
+            // "Pending booking" usually means an item is sitting in the wishlist. The page is already showing
+            // it, so look at it RIGHT NOW (before the reload) and continue or clear it.
             let wl = await quickWishlistCheck(page, remaining, 0);
             if (wl && wl.resumed) return wl.resumed;
 
+            // Reload, and watch whether the site actually answers its wishlist request. If the site REFUSES
+            // that request (HTTP 403 ...), this session can never see or clear the wishlist, and retrying here
+            // would repeat the same message forever: restart from a fresh login instead.
             const cartAnswer = page.waitForResponse((r) => /getCartDetails/i.test(r.url()), { timeout: 12000 }).catch(() => null);
             await page.reload();
             await page.waitForSelector(ROUTE_SELECTOR, { state: 'visible', timeout: ACTION_TIMEOUT_MS });
@@ -746,16 +807,18 @@ function createBot(botId) {
             console.log('--- STARTING LOGIN & NAVIGATION ---');
             setStep(`Round ${progress.round}: logging in and checking the wishlist`);
             const resumedRows = await loginAndOpenBookingPage(page, remaining);
-            if (resumedRows) return resumedRows;
+            if (resumedRows) return resumedRows; // the wishlist item was booked directly (slot was available)
         }
 
+        // Date selection (loops/refreshes until the target date is available)
         setStep(`Round ${progress.round}: waiting for the date to open`);
         const dateSelected = await selectDateOnly(page, remaining);
-        if (dateSelected && dateSelected.resumedRows) return dateSelected.resumedRows;
+        if (dateSelected && dateSelected.resumedRows) return dateSelected.resumedRows; // booked from the wishlist
         if (!dateSelected) {
             throw new Error('Failed to select a date.');
         }
 
+        // Route + slot. The slot's availability decides how many pilgrims we can book now.
         setStep(`Round ${progress.round}: selecting route and time slot`);
         const slot = await selectRouteAndSlot(page, Math.min(remaining.length, MAX_PILGRIMS_PER_BOOKING));
         if (!slot.ok) {
@@ -777,19 +840,22 @@ function createBot(botId) {
             console.log(`ℹ️ Enough seats (${slot.availability}) for all ${remaining.length} remaining pilgrim(s).`);
         }
 
+        // Select "Others (Upto 5 Pilgrims)"
         try {
             await page.locator('mat-radio-button:has-text("Others")').first().locator('label').click({ timeout: 3000 });
         } catch (e) {
-            await page.click('#mat-radio-3');
+            await page.click('#mat-radio-3'); // fallback to the original selector
         }
         console.log('Selected "Others" group option.');
 
+        // Click Select Pilgrim Button
         await Promise.all([
             page.waitForURL('**/piligrimServiceMaster', { timeout: ACTION_TIMEOUT_MS }),
             page.click('button:has-text("Select Pilgrim")')
         ]);
         console.log('Clicked "Select Pilgrim" and navigated to selection page.');
 
+        // Select only the pilgrims that fit
         const picked = await selectPilgrims(page, rowsThisRound);
         if (picked.length === 0) {
             throw new Error('No pilgrim could be ticked on the selection page.');
@@ -799,22 +865,26 @@ function createBot(botId) {
         }
         emitProgress();
 
+        // Submit on pilgrim page
         await Promise.all([
             page.waitForURL('**/darshan', { timeout: ACTION_TIMEOUT_MS }),
             page.click('button#regi_continue:has-text("Submit")')
         ]);
         console.log('Clicked Submit on Pilgrim page and returned to darshan page.');
 
+        // Nominee details (every nominee row on the page)
         setStep(`Round ${progress.round}: filling nominee details`);
         await fillNominees(page, picked);
 
+        // "No" for both contribution options
         await selectContributionNo(page);
 
+        // Wishlist & checkout steps (throws if the booking is not confirmed)
         setStep(`Round ${progress.round}: checkout and payment`);
         try {
             await handleFinalSteps(page);
         } catch (e) {
-            if (e && (e.skipUser || e.restartFromDate)) e.rows = picked.map((p) => p.row);
+            if (e && (e.skipUser || e.restartFromDate)) e.rows = picked.map((p) => p.row); // which pilgrims this message is about
             throw e;
         }
 
@@ -825,84 +895,28 @@ function createBot(botId) {
     // --- 3. HELPER FUNCTIONS ---
     // -------------------------------------------------------------------------
 
+    /**
+     * Initial steps: open the site, login if needed, go to the Virtual-Q booking page,
+     * then clear the wishlist if it has an item. Runs at the start of EVERY round.
+     */
     async function loginAndOpenBookingPage(page, remaining) {
-        await waitLoginTurn();
-
-        const LOGIN_URL = 'https://sabarimalaonline.org/#/login';
-        const DARSHAN_URL = 'https://sabarimalaonline.org/#/darshan';
-        const LOGIN_WAIT_MS = Math.max(ACTION_TIMEOUT_MS, 15000);
-        const NAV_WAIT_MS = Math.max(ACTION_TIMEOUT_MS, 15000);
-
-        const logPageSnapshot = async (tag) => {
-            try {
-                const url = page.url();
-                const title = await page.title().catch(() => '');
-                const bodyText = await page.locator('body').innerText({ timeout: 2500 })
-                    .then((t) => t.replace(/\s+/g, ' ').trim().slice(0, 220))
-                    .catch(() => '');
-                console.log(`   [${tag}] url=${url} | title="${title}" | text="${bodyText || 'BLANK/EMPTY'}"`);
-                console.log(`   [${tag}] recent requests: ${slotApiDiagnostics.slice(-6).join(' | ') || 'none'}`);
-            } catch (e) {
-                console.log(`   [${tag}] could not read page state: ${e.message.split('\n')[0]}`);
-            }
-        };
-
-        await page.goto(LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: NAV_WAIT_MS }).catch(async (e) => {
-            await logPageSnapshot('goto #/login failed');
-            throw e;
-        });
+        await waitLoginTurn(); // other bots log in one at a time, a few seconds apart
+        await page.goto('https://sabarimalaonline.org/#/login');
 
         let needLogin = false;
         try {
-            await page.waitForSelector('#email', { state: 'visible', timeout: LOGIN_WAIT_MS });
+            await page.waitForSelector('#email', { state: 'visible', timeout: 6000 });
             needLogin = true;
         } catch (e) {
-            if (await isWafChallengeVisible(page)) {
-                const cleared = await waitForManualWafClearance(page, WAF_MANUAL_WAIT_MS);
-                if (!cleared) {
-                    await logPageSnapshot('AWS WAF still active');
-                    const wafErr = new Error(`Blocked by AWS WAF security check ("Let's confirm you are human") after waiting ${Math.round(WAF_MANUAL_WAIT_MS / 1000)}s.`);
-                    wafErr.coolDownMs = Math.max(COOLDOWN_MS, 30000);
-                    throw wafErr;
-                }
-                needLogin = await page.locator('#email').first().isVisible().catch(() => false);
-            } else {
-                const alreadyInApp = await Promise.race([
-                    page.locator('#container').first().waitFor({ state: 'visible', timeout: 3000 }).then(() => true).catch(() => false),
-                    page.locator('#wishlist-box').first().waitFor({ state: 'attached', timeout: 3000 }).then(() => true).catch(() => false),
-                    page.locator(ROUTE_SELECTOR).first().waitFor({ state: 'visible', timeout: 3000 }).then(() => true).catch(() => false),
-                ]);
-                if (!alreadyInApp) {
-                    await logPageSnapshot('login form not shown');
-                    const saw405OrWaf = slotApiDiagnostics.some((d) => / 405$|awswaf/i.test(d));
-                    const err = new Error(`Login form (#email) did not appear within ${LOGIN_WAIT_MS / 1000}s and no active session UI was found.`);
-                    if (saw405OrWaf) err.coolDownMs = Math.max(COOLDOWN_MS, 30000);
-                    throw err;
-                }
-                needLogin = false;
-            }
+            needLogin = false;
         }
 
         if (needLogin) {
-            if (!USERNAME || !PASSWORD) {
-                throw new Error('USERNAME or PASSWORD is empty; cannot submit login form.');
-            }
             await page.fill('#email', USERNAME);
             await page.fill('#password', PASSWORD);
-
-            const submitBtn = page.locator('#regi_continue').first();
-            await submitBtn.waitFor({ state: 'visible', timeout: ACTION_TIMEOUT_MS });
-            for (let w = 0; w < 15 && (await submitBtn.isDisabled().catch(() => false)); w++) {
-                await page.waitForTimeout(200);
-            }
-            if (await submitBtn.isDisabled().catch(() => false)) {
-                await logPageSnapshot('login button disabled');
-                throw new Error('Login button (#regi_continue) stayed disabled after filling credentials.');
-            }
-
             await Promise.all([
-                page.waitForURL((u) => !u.toString().includes('#/login'), { timeout: NAV_WAIT_MS }),
-                submitBtn.click({ timeout: ACTION_TIMEOUT_MS }),
+                page.waitForURL('**/home', { timeout: ACTION_TIMEOUT_MS }),
+                page.click('#regi_continue')
             ]);
             console.log('Login attempt successful.');
         } else {
@@ -910,38 +924,34 @@ function createBot(botId) {
         }
 
         if (!page.url().includes('/darshan')) {
-            const container = page.locator('#container').first();
-            const hasContainer = await container.waitFor({ state: 'visible', timeout: NAV_WAIT_MS })
-                .then(() => true)
-                .catch(() => false);
-
-            if (hasContainer) {
-                await Promise.all([
-                    page.waitForURL('**/darshan', { timeout: NAV_WAIT_MS }),
-                    container.click({ timeout: ACTION_TIMEOUT_MS }),
-                ]);
-            } else {
-                console.log('ℹ️ #container not visible; navigating directly to #/darshan...');
-                await page.goto(DARSHAN_URL, { waitUntil: 'domcontentloaded', timeout: NAV_WAIT_MS });
-            }
+            await page.waitForSelector('#container', { state: 'visible', timeout: ACTION_TIMEOUT_MS });
+            await Promise.all([
+                page.waitForURL('**/darshan', { timeout: ACTION_TIMEOUT_MS }),
+                page.click('#container')
+            ]);
         }
         console.log('Navigated to Virtual-Q booking page.');
 
+        // Wishlist check: if an item is there and its slot is still available, finish that booking
+        // (click Proceed). Otherwise clear it and carry on with the normal flow.
         const resumedRows = await clearWishlistIfPresent(page, () => resumeFromWishlistIfSlotAvailable(page, remaining));
         if (resumedRows) return resumedRows;
 
-        try {
-            await page.waitForSelector(ROUTE_SELECTOR, { state: 'visible', timeout: NAV_WAIT_MS });
-        } catch (e) {
-            await logPageSnapshot('route selector timeout');
-            throw e;
-        }
+        await page.waitForSelector(ROUTE_SELECTOR, { state: 'visible', timeout: ACTION_TIMEOUT_MS });
         console.log('Booking page elements are stable. Starting checks.');
     }
 
-    const SLOT_MSG_SETTLE_MS = 1500;
-    let resumeFailedBefore = false;
+    // --- Resume from an existing wishlist item ---
+    // After login: if the wishlist already holds an item AND its slot is still available
+    // (the red #slotMsg text beside "Virtual-Q" is blank), click the wishlist's "Proceed" and finish the
+    // booking from there. If the slot is NOT available (a message is shown), clear the wishlist.
+    const SLOT_MSG_SETTLE_MS = 1500; // the slot message is filled in a moment after the box appears
+    let resumeFailedBefore = false;  // if resuming failed once, the next round clears the wishlist instead
 
+    /**
+     * Compares the wishlist date (shown as dd-mm-yyyy, e.g. "26-11-2026") with the dates set for this bot
+     * (TARGET_DATES). Returns the matching target date, or null if it is different / cannot be read.
+     */
     function matchWishlistDate(wishlistDate) {
         const m = String(wishlistDate || '').match(/(\d{1,2})\D+(\d{1,2})\D+(\d{4})/);
         if (!m) return null;
@@ -984,16 +994,18 @@ function createBot(botId) {
             noteSiteMessage('wishlist', slotMsg, remaining, 'Wishlist item cannot be used');
         }
 
+        // 1) The wishlist date must be one of the dates set in the bot (the time slot is NOT compared).
         const matchedDate = matchWishlistDate(wlDate);
         if (!matchedDate) {
             console.log(`Wishlist date "${wlDate || 'unreadable'}" is not one of the bot's dates (${TARGET_DATES.map((t) => `${t.label} ${t.year}`).join(', ')}). Clearing the wishlist.`);
-            return null;
+            return null; // caller clears it
         }
         console.log(`✅ Wishlist date ${wlDate} matches the bot's date ${matchedDate.label} ${matchedDate.year}.`);
 
+        // 2) The slot of that wishlist item must still be available.
         if (slotMsg) {
             console.log('Slot is NOT available for the wishlist item. Clearing the wishlist.');
-            return null;
+            return null; // caller clears it
         }
 
         console.log('✅ Slot is available for the wishlist item. Clicking "Proceed" in the wishlist.');
@@ -1016,6 +1028,7 @@ function createBot(botId) {
                 }
                 try {
                     await wishlistProceed.waitFor({ state: 'visible', timeout: n === 1 ? ACTION_TIMEOUT_MS : 15000 });
+                    // The slot message can arrive a moment late: look once more right before clicking.
                     await page.waitForTimeout(800);
                     const lateMsg = await box.locator('#slotMsg').first().innerText({ timeout: 1000 })
                         .then((t) => t.replace(/\s+/g, ' ').trim()).catch(() => '');
@@ -1024,31 +1037,34 @@ function createBot(botId) {
                         setStep(`Wishlist says: "${lateMsg}"`);
                         noteSiteMessage('wishlist', lateMsg, rows, 'Wishlist item cannot be used');
                         setStatus(rows, 'pending', { slot: '', date: '' });
-                        return null;
+                        return null; // caller clears it
                     }
                     await clickFirstProceed(page, wishlistProceed);
                     break;
                 } catch (e) {
-                    if (e && (e.restartFromDate || e.skipUser)) throw e;
+                    if (e && (e.restartFromDate || e.skipUser)) throw e; // a known site message
                     if (n === TRIES) throw e;
                     console.log(`⚠️ Wishlist Proceed not usable (${e.message.split('\n')[0]}).`);
                 }
             }
             await checkoutFromProceed(page, null, true);
         } catch (err) {
-            resumeFailedBefore = true;
+            resumeFailedBefore = true; // next round: clear the wishlist and book normally
             err.fromResume = true;
             throw err;
         }
         return rows;
     }
 
+    /** Clicks "Clear Wishlist", confirms with "Yes" and waits until the item is really gone. */
     async function clearWishlistNow(page, clearBtn) {
         let step = 'closing any open dialog';
         try {
+            // An open date picker (or any dialog) puts an overlay over the page that swallows clicks.
             await page.keyboard.press('Escape').catch(() => {});
             await page.locator('.cdk-overlay-backdrop').first().waitFor({ state: 'detached', timeout: 2000 }).catch(() => {});
 
+            // Confirmation popup: "Are you sure you want to clear the Wishlist?" -> Yes
             const yesBtn = page.locator('button.btn-addto-pop:has-text("Yes")').first();
             let confirmed = false;
             for (let attempt = 1; attempt <= 2 && !confirmed; attempt++) {
@@ -1068,6 +1084,7 @@ function createBot(botId) {
             }
             if (!confirmed) throw new Error('the "Yes" confirmation popup never appeared');
 
+            // The item must really be gone (several signals, not only the button).
             step = 'waiting for the wishlist to disappear';
             let gone = false;
             for (let i = 0; i < 25 && !gone; i++) {
@@ -1090,10 +1107,18 @@ function createBot(botId) {
         }
     }
 
+    /**
+     * QUICK wishlist check, used while the bot is already running (date loop, pending-booking message).
+     * It only LOOKS at the page: waitMs = 0 means "check right now, wait for nothing".
+     *   - no item                                   -> returns null
+     *   - item, date matches and slot available     -> books it (Proceed ...) and returns { resumed: rows }
+     *   - item otherwise                            -> clears it and returns { cleared: true }
+     */
     async function quickWishlistCheck(page, remaining, waitMs) {
         const clearBtn = page.locator('#wishlist-box button:has-text("Clear Wishlist")').first();
         let found = false;
         if (waitMs > 0) {
+            // Several signals (Clear button, item lines, "My Wishlist" title), not only the Clear button.
             const end = Date.now() + waitMs;
             while (Date.now() < end && !found) {
                 if (STOPPED) throw new Error('Stopped');
@@ -1113,6 +1138,10 @@ function createBot(botId) {
         return { cleared: true };
     }
 
+    /**
+     * If the wishlist box has an item (the "Clear Wishlist" button is visible),
+     * clears it and confirms the popup. Does nothing when the wishlist is empty.
+     */
     async function describeWishlist(page, when) {
         const info = await page.locator('#wishlist-box').first().evaluate((el) => ({
             text: (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 220),
@@ -1126,6 +1155,7 @@ function createBot(botId) {
         console.log(`   [wishlist diagnostics, ${when}] recent requests: ${slotApiDiagnostics.slice(-8).join(' | ') || 'none seen'}`);
     }
 
+    /** True when the wishlist box shows an item: the Clear button, the item lines or the "My Wishlist" title. */
     async function wishlistShowsItem(page) {
         return page.locator('#wishlist-box').first().evaluate((el) => {
             const vis = (e) => !!(e && (e.offsetWidth || e.offsetHeight || e.getClientRects().length));
@@ -1137,6 +1167,8 @@ function createBot(botId) {
     async function clearWishlistIfPresent(page, beforeClear) {
         console.log('--- CHECKING WISHLIST ---');
         try {
+            // The wishlist box is part of the booking page. If it never appears, the page itself did
+            // not load (blank page / blocked), which is NOT the same as an empty wishlist.
             try {
                 await page.waitForSelector('#wishlist-box', { state: 'attached', timeout: 10000 });
             } catch (e) {
@@ -1146,11 +1178,13 @@ function createBot(botId) {
                 throw new Error(`The booking page did not load (no wishlist box). Page title: "${title}". Page text: "${text || 'blank'}". The site may be blocking this browser.`);
             }
 
+            // Same selector as the original script (.first() only guards against duplicates).
             const clearBtn = page.locator('#wishlist-box button:has-text("Clear Wishlist")').first();
             const appears = async (ms) => {
                 try { await clearBtn.waitFor({ state: 'visible', timeout: ms }); return true; } catch (e) { return false; }
             };
 
+            // After a restart that follows "Add to Wishlist", the item may take a few seconds to load: be patient.
             const patient = wishlistTouched;
             if (patient) {
                 console.log('ℹ️ An item was added to the wishlist earlier, so the wishlist is checked patiently (waiting for the page to finish loading).');
@@ -1158,6 +1192,7 @@ function createBot(botId) {
             }
             const lookMs = patient ? 9000 : WISHLIST_WAIT_MS;
 
+            // The site's own answer to its cart call is the best evidence: cartId 0 means the wishlist is EMPTY.
             const latestCart = () => cartCalls[cartCalls.length - 1];
             const serverSaysEmpty = () => { const c = latestCart(); return !!(c && c.status === 200 && c.cartId === 0); };
             const serverRefused = () => { const c = latestCart(); return !!(c && (c.status === 'failed' || c.status >= 400)); };
@@ -1166,8 +1201,8 @@ function createBot(botId) {
                 while (Date.now() - start < ms) {
                     if (STOPPED) throw new Error('Stopped');
                     if (await wishlistShowsItem(page)) return true;
-                    if (serverSaysEmpty() && Date.now() - start > 1200) return false;
-                    if (serverRefused() && Date.now() - start > 1200) return false;
+                    if (serverSaysEmpty() && Date.now() - start > 1200) return false; // the site said "empty": no need to wait longer
+                    if (serverRefused() && Date.now() - start > 1200) return false;  // the site refused: waiting longer will not help
                     await page.waitForTimeout(400);
                 }
                 return wishlistShowsItem(page);
@@ -1186,6 +1221,8 @@ function createBot(botId) {
                 return;
             }
 
+            // The page is Angular: the wishlist box sometimes does not load on the first visit. Reload and look again,
+            // but only when the site has NOT already said "empty", and slowly if it is refusing requests.
             for (let r = 1; r <= WISHLIST_RELOADS && !found; r++) {
                 if (serverSaysEmpty()) {
                     console.log('✅ The site itself says the wishlist is empty (getCartDetails answered cartId 0). No reload needed.');
@@ -1193,12 +1230,12 @@ function createBot(botId) {
                 }
                 await describeWishlist(page, `look ${r}`);
                 console.log(`Wishlist not shown. Reloading the page and checking again (${r}/${WISHLIST_RELOADS})...`);
-                cartCalls = [];
+                cartCalls = []; // only the site's answers to THIS reload count
                 await reloadAndReport(page).catch((e) => console.log(`⚠️ Reload problem: ${e.message.split('\n')[0]}`));
                 await page.waitForSelector('#wishlist-box', { state: 'attached', timeout: 15000 }).catch(() => {});
                 await page.waitForLoadState('networkidle', { timeout: 6000 }).catch(() => {});
                 found = await lookFor(Math.max(lookMs, 4000));
-                if (!found && serverRefused()) break;
+                if (!found && serverRefused()) break; // a refusal after the reload: handled below
             }
             wishlistTouched = false;
             if (found) wishlistExpected = false;
@@ -1211,7 +1248,7 @@ function createBot(botId) {
                 await describeWishlist(page, 'final');
 
                 if (serverSaysEmpty()) {
-                    wishlistExpected = false;
+                    wishlistExpected = false; // nothing is there (never added, already booked or already cleared)
                     console.log('Wishlist is empty (confirmed by the site). Continuing to date selection.');
                     return;
                 }
@@ -1236,6 +1273,7 @@ function createBot(botId) {
                 return;
             }
 
+            // An item IS in the wishlist. The hook may decide to book it instead of clearing it.
             if (beforeClear) {
                 const handled = await beforeClear();
                 if (handled) return handled;
@@ -1244,10 +1282,15 @@ function createBot(botId) {
             await clearWishlistNow(page, clearBtn);
         } catch (err) {
             if (!err.fromResume) console.log(`⚠️ Wishlist clear failed: ${err.message.split('\n')[0]}`);
-            throw err;
+            throw err; // restarts the round so we never continue with a stale wishlist
         }
     }
 
+    /**
+     * Builds an exact-match regex for a calendar cell's aria-label.
+     * Matches: "Dec 20 2026", "Dec 20, 2026", "December 20, 2026", "December 20 2026", "Dec 020 2026" (leading zero)
+     * Does NOT match "Dec 2 2026", "Dec 21 2026", etc.
+     */
     function buildLabelRegex(targetDate) {
         const dayNum = String(parseInt(targetDate.day, 10));
         return new RegExp(
@@ -1256,9 +1299,12 @@ function createBot(botId) {
         );
     }
 
+    /** How long to wait for the date picker button after a page load (the site can be slow when busy). */
     const DATE_PAGE_WAIT_MS = 20000;
+    /** After this many date-check errors in a row (any step), close the browser and restart from the LOGIN page. */
     const DATE_PAGE_MAX_FAILS = 10;
 
+    /** Logs what the page really looks like (blank? error page? login?) when it does not load. */
     async function describePageState(page) {
         try {
             const title = await page.title().catch(() => '');
@@ -1271,6 +1317,7 @@ function createBot(botId) {
         }
     }
 
+    /** Reloads the page and reports an HTTP error status (429 = too many requests, 403 = blocked, 5xx = site down). */
     async function reloadAndReport(page) {
         const resp = await page.reload();
         if (resp && resp.status() >= 400) {
@@ -1278,14 +1325,19 @@ function createBot(botId) {
         }
     }
 
+    /** 7 seconds plus a random 0-3 seconds, so several bots do not hit the site in lockstep. */
     const refreshPause = () => 7000 + Math.floor(Math.random() * 3000);
 
+    /**
+     * Dynamically navigates the Angular Material calendar to the exact month and year
+     * specified in TARGET_DATES and selects the exact target day (only if it is enabled).
+     */
     async function selectDateOnly(page, remaining) {
-        diagOff();
+        diagOff(); // no request listeners while waiting for the date (see the note above diagOn)
         try {
             return await selectDateLoop(page, remaining);
         } finally {
-            diagOn(page);
+            diagOn(page); // the next phases (route/slot, checkout) use the diagnostics again
         }
     }
 
@@ -1298,7 +1350,7 @@ function createBot(botId) {
         const calendarToggleButton = page.locator('mat-datepicker-toggle button').first();
         const calendarBody = page.locator('.mat-calendar-body');
 
-        let pickerFails = 0;
+        let pickerFails = 0; // consecutive date-check errors (reset as soon as the calendar loads normally)
 
         while (true) {
             if (STOPPED) throw new Error('Stopped');
@@ -1307,6 +1359,9 @@ function createBot(botId) {
             try {
                 await calendarToggleButton.waitFor({ state: 'visible', timeout: DATE_PAGE_WAIT_MS });
 
+                // Instant wishlist look (no waiting) while the calendar is still CLOSED. The open calendar
+                // covers the page with an overlay that blocks clicks, so "Clear Wishlist" must never be
+                // clicked while it is open.
                 stage = 'checking the wishlist';
                 const wl1 = await quickWishlistCheck(page, remaining, 0);
                 if (wl1 && wl1.resumed) return { resumedRows: wl1.resumed };
@@ -1318,7 +1373,7 @@ function createBot(botId) {
                 stage = 'waiting for the calendar grid';
                 await calendarBody.waitFor({ state: 'visible', timeout: ACTION_TIMEOUT_MS });
                 console.log('Calendar loaded. Checking available dates...');
-                pickerFails = 0;
+            pickerFails = 0; // the page works again, so the error streak is over
                 stage = 'checking target dates';
 
                 for (const targetDate of TARGET_DATES) {
@@ -1330,12 +1385,14 @@ function createBot(botId) {
                         continue;
                     }
 
+                    // Navigate forward or backward up to 12 months until header matches target month & year
                     for (let step = 0; step < 12; step++) {
                         const headerText = (await periodHeader.innerText()).trim().toUpperCase();
                         const currentMonthIndex = MONTH_NAMES.findIndex(m => headerText.includes(m));
                         const yearMatch = headerText.match(/\d{4}/);
                         const currentYear = yearMatch ? parseInt(yearMatch[0], 10) : targetYear;
 
+                        // Stop navigating once calendar displays the target month and year
                         if (currentMonthIndex === targetMonthIndex && currentYear === targetYear) {
                             break;
                         }
@@ -1358,9 +1415,11 @@ function createBot(botId) {
                             await prevMonthBtn.click();
                         }
 
+                        // Brief pause so Angular re-renders the month grid before reading the header again
                         await page.waitForTimeout(250);
                     }
 
+                    // Confirm the calendar really landed on the target month/year before looking for the day
                     const finalHeader = (await periodHeader.innerText()).trim().toUpperCase();
                     const finalYearMatch = finalHeader.match(/\d{4}/);
                     const onTargetMonth =
@@ -1373,9 +1432,14 @@ function createBot(botId) {
                         continue;
                     }
 
+                    // Find the exact day cell in the month currently displayed.
+                    // The calendar is already on the target month/year (checked above), so the
+                    // visible day number is the most reliable thing to match. aria-label is a fallback.
                     const dayNum = String(parseInt(targetDate.day, 10));
                     const labelRegex = buildLabelRegex(targetDate);
                     const cells = page.locator('td.mat-calendar-body-cell');
+                    // Read ALL calendar cells with ONE browser call (the old way made ~4 calls per cell,
+                    // ~170 calls per pass, which is a lot of CPU when many bots run together).
                     const cellData = await page.$$eval('td.mat-calendar-body-cell', (els) => els.map((el) => ({
                         text: (el.innerText || '').trim(),
                         label: (el.getAttribute('aria-label') || '').trim(),
@@ -1432,12 +1496,15 @@ function createBot(botId) {
                     console.log('--- ✅ DATE SELECTED. Proceeding to Route Selection. ---');
                     return true;
                 } else {
+                    // Close the calendar with Escape (clicking the toggle again can be blocked by the overlay)
                     await page.keyboard.press('Escape').catch(() => {});
 
+                    // Second instant wishlist look: the calendar is closed again and the wishlist has had
+                    // the whole pass to load, so an item that showed up late is caught here.
                     stage = 'checking the wishlist';
                     const wl2 = await quickWishlistCheck(page, remaining, 0);
                     if (wl2 && wl2.resumed) return { resumedRows: wl2.resumed };
-                    if (wl2 && wl2.cleared) continue;
+                    if (wl2 && wl2.cleared) continue; // wishlist is clean: check the dates again right away
 
                     console.log('No available dates. Refreshing in about 7 seconds...');
                     await page.waitForTimeout(refreshPause());
@@ -1446,7 +1513,7 @@ function createBot(botId) {
 
             } catch (err) {
                 if (STOPPED) throw new Error('Stopped');
-                if (err && err.fromResume) throw err;
+                if (err && err.fromResume) throw err; // continuing from the wishlist failed: restart from login
                 console.log(`Error while checking dates (${stage}): ${err.message.split('\n')[0]}`);
                 if (page.isClosed()) throw new Error('The page was closed.');
                 if (await page.locator('#email').isVisible().catch(() => false)) {
@@ -1456,6 +1523,8 @@ function createBot(botId) {
                 if (pickerFails === 1 || pickerFails % 5 === 0) await describePageState(page);
                 console.log(`   (date-check error ${pickerFails}/${DATE_PAGE_MAX_FAILS} in a row)`);
                 if (pickerFails >= DATE_PAGE_MAX_FAILS) {
+                    // The round fails -> this browser is closed -> a NEW browser opens at the login page,
+                    // logs in again and runs every step from the beginning.
                     throw new Error(`The date page failed ${pickerFails} times in a row (last step: ${stage}). Closing this browser and restarting from the login page.`);
                 }
                 await page.waitForTimeout(refreshPause());
@@ -1464,6 +1533,12 @@ function createBot(botId) {
         }
     }
 
+    /**
+     * Selects the route and then picks a slot based on its "Availability: N" number.
+     *  - Prefers the first slot that has enough seats for ALL pilgrims still needed.
+     *  - If no slot is big enough, picks the slot with the MOST seats (partial booking).
+     * Returns { ok, availability } where availability is the seat count of the chosen slot.
+     */
     async function selectRouteAndSlot(page, neededCount) {
         console.log('--- STARTING ROUTE SELECTION ---');
         slotApiDiagnostics = [];
@@ -1490,22 +1565,24 @@ function createBot(botId) {
         try {
             await page.waitForSelector(AVAILABLE_SLOT_SELECTOR, { timeout: SLOW_WAIT_MS });
             slotStage = 'reading slot details';
-            await page.waitForTimeout(500);
+            await page.waitForTimeout(500); // let all slot cards finish rendering
 
             const slots = page.locator(TIME_SLOT_CLICK_PARENT);
             const slotCount = await slots.count();
 
+            // Read the time and seat count of every slot
             const slotInfo = [];
             for (let i = 0; i < slotCount; i++) {
                 const slot = slots.nth(i);
                 const time = ((await slot.locator('.slot-dar-3').first().innerText()) || '').trim();
                 const text = (await slot.locator('.slot-dar-5').first().innerText()) || '';
                 const m = text.match(/Availability:\s*(\d+)/i);
-                const seats = m ? parseInt(m[1], 10) : null;
+                const seats = m ? parseInt(m[1], 10) : null; // null = could not read the number
                 slotInfo.push({ index: i, time, seats });
             }
             console.log('Slots found: ' + slotInfo.map(s => `${s.time}=${s.seats === null ? '?' : s.seats}`).join(' | '));
 
+            // Ignore slots that clearly have 0 seats
             const usable = slotInfo.filter(s => s.seats === null || s.seats > 0);
             if (usable.length === 0) {
                 console.log('⚠️ Route selected, but every slot has 0 seats.');
@@ -1515,12 +1592,14 @@ function createBot(botId) {
             let chosen = null;
 
             if (AUTO_SLOT_SELECTION === 1) {
+                // AUTO: first slot that fits everyone; otherwise the slot with the most seats
                 chosen = usable.find(s => s.seats === null || s.seats >= neededCount);
                 if (!chosen) {
                     chosen = usable.reduce((best, s) => (s.seats > best.seats ? s : best), usable[0]);
                 }
                 console.log('Slot mode: AUTO');
             } else {
+                // PARTICULAR: only the slots listed in SLOT_PREFERENCES, in priority order
                 console.log(`Slot mode: PARTICULAR (${SLOT_PREFERENCES.join(', ')})`);
                 const norm = (t) => String(t).replace(/\s+/g, '');
                 for (const wanted of SLOT_PREFERENCES) {
@@ -1563,8 +1642,15 @@ function createBot(botId) {
 
     const normalizeText = (t) => String(t || '').replace(/\s+/g, ' ').trim().toLowerCase();
 
-    const VOTER_ID_VALUE = '10007';
+    // ---------------------------------------------------------------------
+    // Changing a pilgrim's Photo ID (used for skipped pilgrims that the site keeps blocking with
+    // "You cannot make transaction until you avail previous booking").
+    // Flow: account menu -> Pilgrim List -> Edit -> Photo ID Type = Voter ID -> random Voter ID number
+    //       -> Update -> OK on the success popup.
+    // ---------------------------------------------------------------------
+    const VOTER_ID_VALUE = '10007'; // <option value="10007">Voter ID</option>
 
+    /** Voter ID: 3 random capital letters followed by 7 random digits (10 characters), e.g. KTR4821937. */
     function randomVoterId() {
         const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
         let id = '';
@@ -1573,9 +1659,11 @@ function createBot(botId) {
         return id;
     }
 
+    /** Waits until the page address (hash route) matches, e.g. /editPilgrim. */
     const waitForRoute = (page, re, ms) => page.waitForFunction(
         (src) => new RegExp(src, 'i').test(location.href), re.source, { timeout: ms || ACTION_TIMEOUT_MS });
 
+    /** Clicks normally; if the element is covered / has no size, clicks it directly inside the page. */
     async function clickOrForce(locator, ms) {
         try {
             await locator.click({ timeout: ms || 3500 });
@@ -1584,6 +1672,7 @@ function createBot(botId) {
         }
     }
 
+    /** Collects what the page is showing when a step fails: address, visible messages, invalid fields. */
     async function editFailureDiagnostics(page, row, step) {
         try {
             const info = await page.evaluate(() => {
@@ -1617,8 +1706,11 @@ function createBot(botId) {
         }
     }
 
+    // The Pilgrim List page contains TWO copies of the table: a mobile one (<mat-row>, hidden on a PC) and a
+    // desktop one (<tr class="mat-row">). Only rows that are really visible may be used.
     const PILGRIM_ROW_SEL = 'tr.mat-row:visible, mat-row:visible, tr.mat-mdc-row:visible';
 
+    /** Opens the account menu and clicks "Pilgrim List" (the page only opens this way, not by address). */
     async function openPilgrimList(page, mark) {
         if (!/pilgrimList/i.test(page.url())) {
             mark('opening the account menu');
@@ -1626,6 +1718,8 @@ function createBot(botId) {
             await menu.waitFor({ state: 'attached', timeout: ACTION_TIMEOUT_MS });
             const item = page.locator('div[routerlink="/pilgrimList"]').first();
 
+            // The menu icon is an empty span, so a normal click can miss. Try three ways, checking each time
+            // that the "Pilgrim List" entry really appeared.
             let opened = false;
             for (let attempt = 1; attempt <= 3 && !opened; attempt++) {
                 try {
@@ -1648,6 +1742,13 @@ function createBot(botId) {
         console.log('Opened the Pilgrim List page.');
     }
 
+    /**
+     * Finds the row of a pilgrim (original row number) on the Pilgrim List page.
+     * The pilgrim is recognised by name / age / gender words remembered from the selection page.
+     * Photo ID words and numbers are IGNORED on purpose: the Pilgrim List shows the Photo ID type and a
+     * masked number, and after an edit the type is "Voter ID" instead of "Aadhaar", so they never match.
+     * Returns a locator or null.
+     */
     async function findPilgrimListRow(page, originalRow) {
         const rows = page.locator(PILGRIM_ROW_SEL);
         const count = await rows.count();
@@ -1690,6 +1791,7 @@ function createBot(botId) {
         return rows.nth(best);
     }
 
+    /** Text of the visible error messages on the edit page (empty string if none). */
     async function visibleEditErrors(page) {
         return page.evaluate(() => {
             const vis = (el) => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
@@ -1698,6 +1800,7 @@ function createBot(botId) {
         }).catch(() => '');
     }
 
+    /** On the edit page: Photo ID Type = Voter ID, a new random Voter ID number, Update, OK. */
     async function changePhotoIdToVoterId(page, mark) {
         mark('selecting Voter ID');
         const typeSelect = page.locator('select[name="proofId"]').first();
@@ -1711,8 +1814,9 @@ function createBot(botId) {
         const chosen = await typeSelect.evaluate((el) => (el.options[el.selectedIndex] && el.options[el.selectedIndex].text.trim()) || '');
         console.log(`Photo ID Type selected: ${chosen}`);
         if (!/voter/i.test(chosen)) throw new Error(`Photo ID Type is still "${chosen || 'empty'}" after selecting Voter ID.`);
-        await page.waitForTimeout(700);
+        await page.waitForTimeout(700); // the page re-draws the number box after the type changes
 
+        // Up to 3 tries: the site may refuse a number (already used / not valid); each try uses a NEW random number.
         let lastPopup = '';
         for (let attempt = 1; attempt <= 3; attempt++) {
             mark('typing the Voter ID number');
@@ -1729,7 +1833,7 @@ function createBot(botId) {
                 typed = (await numberInput.inputValue()).toUpperCase();
             }
             if (typed !== voterId) throw new Error(`The Photo ID Number box did not accept "${voterId}" (it shows "${typed}").`);
-            await numberInput.press('Tab');
+            await numberInput.press('Tab'); // blur so the page validates the new number
             console.log(`Photo ID Number entered: ${voterId} (try ${attempt}/3)`);
 
             mark('clicking Update');
@@ -1742,6 +1846,7 @@ function createBot(botId) {
             }
             await clickOrForce(updateBtn, 3500);
 
+            // Popup: "Pilgrim Details has been updated successfully."  -> OK
             mark('waiting for the Update result popup');
             const popup = page.locator('.feedback_form').first();
             const deadline = Date.now() + SLOW_WAIT_MS;
@@ -1773,6 +1878,14 @@ function createBot(botId) {
         throw new Error(`The site refused the Voter ID update 3 times. Last popup: "${lastPopup}"`);
     }
 
+    /**
+     * Changes the Photo ID of every given pilgrim (original row numbers).
+     * Returns { edited: [rows], removed: [rows], failed: [rows], reasons: { row: "step: message" } }
+     *   edited  - Photo ID changed to a new Voter ID
+     *   removed - NO Edit button on the Pilgrim List (that pilgrim is already booked / has a transaction):
+     *             not edited, and to be dropped from this bot's booking list
+     *   failed  - something went wrong for this pilgrim; reasons[row] says at WHICH STEP and why
+     */
     async function changePilgrimDetails(page, rows) {
         const result = { edited: [], removed: [], failed: [], reasons: {} };
         for (const row of rows) {
@@ -1799,6 +1912,7 @@ function createBot(botId) {
                     continue;
                 }
 
+                // The edit page only opens by clicking Edit (it cannot be opened by address).
                 mark('clicking Edit');
                 await editButton.scrollIntoViewIfNeeded().catch(() => {});
                 await clickOrForce(editButton, 4000);
@@ -1818,18 +1932,26 @@ function createBot(botId) {
                 const onScreen = await editFailureDiagnostics(page, row, step);
                 result.failed.push(row);
                 result.reasons[row] = `${step}: ${why}${onScreen ? ` | page shows: ${onScreen}` : ''}`;
+                // go back to a known page so the next pilgrim starts clean
                 await page.goto('https://sabarimalaonline.org/#/darshan').catch(() => {});
             }
         }
         return result;
     }
 
+    /**
+     * Selects the given pilgrim rows (original row numbers from PILGRIM_ROWS).
+     * Each pilgrim is remembered by the text of its row, so if the list changes after
+     * earlier pilgrims are booked, the right person is still found.
+     * Returns [{ row, index }] for the pilgrims actually ticked (original row + current list position).
+     */
     async function selectPilgrims(page, rowsToSelect) {
         console.log('--- STARTING PILGRIM SELECTION ---');
 
         await page.waitForSelector('mat-row', { timeout: ACTION_TIMEOUT_MS });
         const rows = page.locator('mat-row');
 
+        // Read the current list of row texts
         const readRowTexts = async () => {
             const n = await rows.count();
             const texts = [];
@@ -1839,6 +1961,7 @@ function createBot(botId) {
             return texts;
         };
 
+        // First time on this page: remember who is in each configured row
         let currentTexts = await readRowTexts();
         for (const rowIndex of PILGRIM_ROWS) {
             if (!(rowIndex in pilgrimIdentity) && currentTexts[rowIndex - 1]) {
@@ -1849,7 +1972,8 @@ function createBot(botId) {
         const selectedRows = [];
 
         for (const originalRow of rowsToSelect) {
-            let currentIndex = originalRow;
+            // Find where this pilgrim is on the page right now
+            let currentIndex = originalRow; // default: same row number
             const identity = pilgrimIdentity[originalRow];
 
             if (identity) {
@@ -1887,17 +2011,25 @@ function createBot(botId) {
         return selectedRows;
     }
 
+    /**
+     * Fills the nominee table. The site shows one nominee row per selected pilgrim,
+     * so this loops over every row on the page and fills each one with DEFAULT_NOMINEE
+     * (or a per-row entry from NOMINEE_OVERRIDES). Works for any number of pilgrims.
+     */
     async function fillNominees(page, picked) {
         console.log('--- STARTING NOMINEE DETAILS ---');
 
+        // The nominee table lists the ticked pilgrims in list order, so table row i belongs to ordered[i].
         const ordered = [...picked].sort((a, b) => a.index - b.index);
 
         const ROW_SELECTOR = '#nominee-table-wrapper tbody tr';
         const NAME_INPUT = 'input[placeholder="Enter Nominee Name"]';
         const AGE_INPUT = 'input[placeholder="Enter Age"]';
 
+        // Wait for the first nominee row to appear
         await page.waitForSelector(`${ROW_SELECTOR} ${NAME_INPUT}`, { state: 'visible', timeout: ACTION_TIMEOUT_MS });
 
+        // Rows can render one by one, so wait until the row count stops changing
         const rows = page.locator(ROW_SELECTOR);
         let rowCount = await rows.count();
         for (let attempt = 0; attempt < 10; attempt++) {
@@ -1910,7 +2042,7 @@ function createBot(botId) {
 
         for (let i = 0; i < rowCount; i++) {
             const rowNumber = i + 1;
-            const owner = ordered[i];
+            const owner = ordered[i]; // the pilgrim this nominee row belongs to
             const nominee = (owner && NOMINEE_OVERRIDES[owner.row]) || DEFAULT_NOMINEE;
             const row = rows.nth(i);
 
@@ -1918,6 +2050,7 @@ function createBot(botId) {
             const age = String(nominee.age).trim();
             const relationValue = RELATION_VALUES[String(nominee.relation).trim().toLowerCase()];
 
+            // Validate against the site's own rules before typing
             if (!/^[a-zA-Z ]+$/.test(name) || name.length > 32) {
                 console.log(`⚠️ Row ${rowNumber}: name "${name}" must be letters/spaces only, max 32 chars. Skipping this row.`);
                 continue;
@@ -1935,6 +2068,8 @@ function createBot(botId) {
             await row.locator(NAME_INPUT).fill(name);
             await row.locator(AGE_INPUT).fill(age);
             await row.locator('select').selectOption(relationValue);
+
+            // Blur the last field so Angular marks the row as touched/valid
             await row.locator(AGE_INPUT).press('Tab');
 
             console.log(`✅ Row ${rowNumber}${owner ? ` (pilgrim row ${owner.row})` : ''} filled: ${name}, ${age}, ${nominee.relation}`);
@@ -1943,6 +2078,13 @@ function createBot(botId) {
         console.log('--- ✅ NOMINEE DETAILS DONE ---');
     }
 
+    /**
+     * Selects "No" in both contribution sections:
+     *   1. Contribute for Pilgrim Relief fund   (radio group name="contribute")
+     *   2. Clean Sabarimala Project (Optional)  (radio group name="sanityYesOrNo")
+     * Radio ids like #mat-radio-12 change between page loads, so we find each group by its
+     * name and pick the "no" option inside it.
+     */
     async function selectContributionNo(page) {
         console.log('--- STARTING CONTRIBUTION OPTIONS ---');
 
@@ -1978,6 +2120,10 @@ function createBot(botId) {
         console.log('--- ✅ CONTRIBUTION OPTIONS DONE ---');
     }
 
+    /**
+     * Reads any validation message / toast / popup text currently on the page,
+     * so the log shows WHY "Add to Wishlist" did not open the Proceed popup.
+     */
     async function pageProblemText(page) {
         try {
             const texts = await page.evaluate(() => {
@@ -2003,6 +2149,11 @@ function createBot(botId) {
         }
     }
 
+    /**
+     * Looks (in the page and all its frames) for the booking popup (.feedback_form).
+     * Returns { success, text, okButton } or null when no popup is showing.
+     * success = the popup says "Your transaction is successful ... Transaction ID".
+     */
     async function findConfirmationPopup(page) {
         for (const frame of page.frames()) {
             try {
@@ -2020,6 +2171,13 @@ function createBot(botId) {
         return null;
     }
 
+    /**
+     * Waits (up to FEEDBACK_WAIT_MS) for the booking popup. This is the ONLY success signal:
+     *   - popup saying "transaction is successful"  -> booked (Transaction ID is logged, OK is clicked)
+     *   - a popup saying anything else              -> failed right away (its text is logged)
+     *   - no popup at all                           -> failed after the wait
+     * Returns true only for a confirmed booking.
+     */
     async function verifyBookingSuccess(page) {
         console.log('--- VERIFYING BOOKING (waiting for the "Booking Confirmation" popup) ---');
         lastTransactionId = '';
@@ -2058,6 +2216,12 @@ function createBot(botId) {
         return false;
     }
 
+    /**
+     * Prints everything needed to tell a BOT problem from a WEBSITE problem when
+     * "Add to Wishlist" does nothing: which form fields the site itself marks invalid,
+     * the state of the button, the slot cards, and the latest wishlist requests.
+     * Also saves a screenshot in ./debug/.
+     */
     async function dumpWishlistDiagnostics(page, label) {
         try {
             const info = await page.evaluate(() => {
@@ -2083,6 +2247,7 @@ function createBot(botId) {
             console.log(`   [wishlist diagnostics: ${label}] fields the SITE marks invalid: ${info.invalid.length ? info.invalid.join(' || ') : 'none'}`);
             console.log(`   [wishlist diagnostics: ${label}] slot cards: ${info.slots.length ? info.slots.join(' || ') : 'none on page'}`);
             console.log(`   [wishlist diagnostics: ${label}] last requests: ${slotApiDiagnostics.slice(-8).join(' | ') || 'none seen'}`);
+            const fs = require('fs');
             fs.mkdirSync('debug', { recursive: true });
             const file = `debug/bot${botId}-wishlist-${Date.now()}.png`;
             await page.screenshot({ path: file, fullPage: true, timeout: 5000 });
@@ -2092,11 +2257,20 @@ function createBot(botId) {
         }
     }
 
+    // Messages the site shows (in a .error-msg box) right after "Add to Wishlist":
+    //  - PENDING_SLOT: the slot cannot be booked right now  -> retry from DATE SELECTION (same browser)
+    //  - BLOCKED:      a previous booking was not availed   -> skip this attempt, close the browser, restart from LOGIN
+    // If neither message shows up, the checkout continues with the Proceed button as usual.
     const MSG_PENDING_SLOT = /already having pending booking|sufficient quota is not available/i;
     const MSG_BLOCKED = /cannot make transaction until you avail previous booking/i;
 
+    /**
+     * After "Add to Wishlist": waits up to 8 s for the Proceed popup or one of the site's messages.
+     * Returns { type: 'popup' | 'pending-slot' | 'blocked' | 'none', text }.
+     */
     async function waitForPopupOrMessage(page, proceedButton) {
-        const deadline = Date.now() + 12000;
+        const deadline = Date.now() + 12000; // if the box has not shown the item by then, the page is refreshed (see continueFromWishlistBox)
+        const wishlistProceed = page.locator('#wishlist-box button:has-text("Proceed")').first();
         while (Date.now() < deadline) {
             if (STOPPED) throw new Error('Stopped');
             const texts = await page.locator('.error-msg:visible').allInnerTexts().catch(() => []);
@@ -2104,10 +2278,13 @@ function createBot(botId) {
             if (text && MSG_PENDING_SLOT.test(text)) return { type: 'pending-slot', text };
             if (text && MSG_BLOCKED.test(text)) return { type: 'blocked', text };
 
+            // A Proceed popup that is NOT the wishlist box's own button.
             if (await proceedButton.isVisible().catch(() => false)) {
                 const inWishlistBox = await proceedButton.evaluate((el) => !!el.closest('#wishlist-box')).catch(() => false);
                 if (!inWishlistBox) return { type: 'popup', text: '' };
             }
+            // No error, and the item now shows in the wishlist box (right corner) with its Proceed button.
+            // (the box's Proceed button counts even if the page marks it hidden: it is clicked directly later)
             if ((await page.locator('#wishlist-box button:has-text("Proceed")').count()) > 0 && (await wishlistShowsItem(page))) {
                 return { type: 'wishlist', text: '' };
             }
@@ -2117,17 +2294,25 @@ function createBot(botId) {
         return { type: 'none', text: '' };
     }
 
+    /**
+     * Handles the wishlist and proceed steps, then CONFIRMS the booking.
+     * Throws a normal error if anything is not confirmed, so the round restarts,
+     * the wishlist is cleared, and the same pilgrims are tried again.
+     */
     async function handleFinalSteps(page) {
         console.log('--- STARTING FINAL CHECKOUT STEPS ---');
 
         const firstProceedButton = page.locator('button:visible:has-text("Proceed")').first();
 
+        // An item already in the wishlist (added by hand / loaded late) must not get a second one on top.
+        // Restart from login: the wishlist check there continues it (date matches) or clears it.
         if (await page.locator('#wishlist-box button:has-text("Clear Wishlist")').first().isVisible().catch(() => false)) {
             throw new Error('A wishlist item is on the page before Add to Wishlist. Restarting from login so it is continued or cleared first.');
         }
 
+        // ---- Phase 1: Add to Wishlist -> wait for the Proceed popup (retry the click if needed) ----
         let popupShown = false;
-        let viaWishlist = false;
+        let viaWishlist = false; // true when the item must be continued with the wishlist box's Proceed button
         for (let attempt = 1; attempt <= ADD_TO_WISHLIST_ATTEMPTS && !popupShown; attempt++) {
             if (STOPPED) throw new Error('Stopped');
             const addOkBefore = wishlistAddOk;
@@ -2171,6 +2356,8 @@ function createBot(botId) {
                 throw e;
             }
 
+            // No message, no popup, no item in the box yet. If the site ACCEPTED the add (the form was reset), the item is
+            // in the wishlist but the box has not refreshed: refresh the page and continue from the wishlist box.
             if (wishlistAddOk > addOkBefore) {
                 console.log('ℹ️ The site accepted Add to Wishlist and showed no error, but the wishlist box has not shown the item yet. Will refresh the page and click Proceed in the wishlist box.');
                 viaWishlist = true;
@@ -2178,8 +2365,13 @@ function createBot(botId) {
                 break;
             }
 
+            // Neither message and no popup: unknown problem.
             console.log(`⚠️ Proceed popup did not appear after attempt ${attempt}. Page says: ${await pageProblemText(page)}`);
             await dumpWishlistDiagnostics(page, 'popup missing');
+            // Do NOT click again or touch the form: after a successful "Add to Wishlist" the site
+            // resets the booking form (empty route/date, disabled button), so retrying here is useless
+            // and the wishlist is not cleared. Restart from the login page instead; the wishlist check
+            // right after login either finishes this booking (date matches + slot available) or clears it.
             const siteAccepted = wishlistAddOk > addOkBefore;
             throw new Error(siteAccepted
                 ? 'The site accepted Add to Wishlist but the Proceed popup did not open (the item may be in the wishlist). Restarting from the login page; the wishlist is checked there.'
@@ -2197,7 +2389,7 @@ function createBot(botId) {
         }
 
         if (viaWishlist) {
-            await continueFromWishlistBox(page);
+            await continueFromWishlistBox(page);   // waits for the item, clicks its Proceed, refreshes the page and retries if needed
             await checkoutFromProceed(page, null, true);
         } else {
             await checkoutFromProceed(page, null);
@@ -2206,6 +2398,11 @@ function createBot(botId) {
 
     const WISHLIST_REFRESH_TRIES = 3;
 
+    /**
+     * After "Add to Wishlist" was accepted with no error: waits for the item and its Proceed button in the wishlist box
+     * (right corner) and clicks Proceed. If the box does not show the item, or Proceed cannot be clicked, the page is
+     * REFRESHED and it is tried again (up to WISHLIST_REFRESH_TRIES times) before giving up and restarting from login.
+     */
     async function continueFromWishlistBox(page) {
         const box = page.locator('#wishlist-box').first();
         let lastWhy = 'The wishlist box did not show the item';
@@ -2213,12 +2410,14 @@ function createBot(botId) {
             if (STOPPED) throw new Error('Stopped');
             if (n > 1) {
                 console.log(`🔄 ${lastWhy}. Refreshing the page and trying again (${n}/${WISHLIST_REFRESH_TRIES})...`);
-                cartCalls = [];
+                cartCalls = []; // only the site's answers to THIS refresh count
                 await reloadAndReport(page).catch((e) => console.log(`⚠️ Refresh problem: ${e.message.split('\n')[0]}`));
                 await page.waitForSelector('#wishlist-box', { state: 'attached', timeout: 15000 }).catch(() => {});
                 await page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => {});
             }
 
+            // The item is in the wishlist box (right side of the page). Its Proceed button counts whether the page
+            // shows it or hides it: hidden / disabled buttons are handled when clicking (see clickFirstProceed).
             const proceedInBox = box.locator('button:has-text("Proceed")');
             const deadline = Date.now() + (n === 1 ? 8000 : 15000);
             let ready = false;
@@ -2239,7 +2438,8 @@ function createBot(botId) {
                 continue;
             }
 
-            await page.waitForTimeout(SLOT_MSG_SETTLE_MS);
+            // Slot check: the red slot message ("Slot Unavailable") means the slot cannot be booked -> clear the wishlist.
+            await page.waitForTimeout(SLOT_MSG_SETTLE_MS); // the message is filled in a moment after the box appears
             const slotMsg = await box.locator('#slotMsg').first().innerText({ timeout: 1500 })
                 .then((t) => t.replace(/\s+/g, ' ').trim()).catch(() => '');
             if (slotMsg) {
@@ -2258,7 +2458,7 @@ function createBot(botId) {
                 await clickFirstProceed(page, null);
                 return;
             } catch (e) {
-                if (e && (e.restartFromDate || e.skipUser)) throw e;
+                if (e && (e.restartFromDate || e.skipUser)) throw e; // a known site message
                 lastWhy = `Proceed could not be clicked (${e.message.split('\n')[0]})`;
             }
         }
@@ -2268,6 +2468,7 @@ function createBot(botId) {
         throw giveUp;
     }
 
+    /** A known site message (see MSG_PENDING_SLOT / MSG_BLOCKED) turned into the error the retry loop understands. */
     function siteMessageError(text) {
         if (MSG_PENDING_SLOT.test(text)) {
             const e = new Error('Pending booking for the same slot / quota not available. Retrying from date selection.');
@@ -2286,10 +2487,18 @@ function createBot(botId) {
         return texts.join(' ').replace(/\s+/g, ' ').trim();
     }
 
+    /**
+     * Clicks the FIRST "Proceed" and makes sure the page really moved on.
+     * There can be several "Proceed" buttons at once (the wishlist box on the page AND the popup that sits
+     * on top of it behind a dark backdrop). A click on a covered button never reaches it, so the buttons are
+     * tried in a sensible order (popup first), a covered one is clicked directly in the page, and every try is
+     * checked: did the page move on, did the site show a message, or is it stuck?
+     */
     async function clickFirstProceed(page, preferredButton) {
         const startUrl = page.url();
-        const all = page.locator('button:has-text("Proceed")');
+        const all = page.locator('button:has-text("Proceed")'); // visible AND hidden ones
 
+        // Describe every Proceed button on the page (this is what the log shows if something goes wrong).
         const infos = await all.evaluateAll((els) => els.map((el, index) => ({
             index,
             id: el.id || '',
@@ -2300,6 +2509,8 @@ function createBot(botId) {
         })));
         console.log(`"Proceed" button(s) on the page: ${infos.length ? infos.map((i) => `#${i.index}${i.inPopup ? ' popup' : ''}${i.inWishlist ? ' wishlist-box' : ''}${i.visible ? '' : ' HIDDEN'}${i.disabled ? ' DISABLED' : ''}${i.id ? ' id=' + i.id : ''}`).join(' | ') : 'none'}`);
 
+        // Order: enabled + visible buttons first (popup, then other, the wishlist box last), then enabled HIDDEN
+        // buttons, then disabled ones. Later in the page first inside each group.
         const rank = (i) => (i.disabled ? 6 : 0) + (i.visible ? 0 : 3) + (i.inPopup ? 0 : (i.inWishlist ? 2 : 1));
         const order = infos.slice().sort((x, y) => rank(x) - rank(y) || y.index - x.index).map((i) => ({ button: all.nth(i.index), visible: i.visible }));
         if (preferredButton) order.unshift({ button: preferredButton, visible: await preferredButton.isVisible().catch(() => false) });
@@ -2314,7 +2525,7 @@ function createBot(botId) {
                 try {
                     await button.click({ timeout: 3500 });
                 } catch (e) {
-                    how = 'clicked directly in the page (it was covered)';
+                    how = 'clicked directly in the page (it was covered)'; // covered by another element
                     await button.evaluate((el) => el.click()).catch(() => {});
                 }
             } else {
@@ -2341,6 +2552,7 @@ function createBot(botId) {
         throw new Error('Proceed was clicked but the page did not move on.');
     }
 
+    /** After the first Proceed: waits for the payment page's Proceed button, watching for the site's messages. */
     async function waitForPaymentProceed(page) {
         const deadline = Date.now() + SLOW_WAIT_MS;
         const target = page.locator('button#regi_continue:has-text("Proceed")').first();
@@ -2355,17 +2567,24 @@ function createBot(botId) {
         throw new Error(`the payment page's Proceed button did not appear within ${SLOW_WAIT_MS / 1000}s`);
     }
 
+    /**
+     * first "Proceed" (the Add-to-Wishlist popup OR the wishlist box) -> payment gateway page
+     * -> its single "Proceed" button -> "Booking Confirmation" popup.
+     * Throws unless the booking is confirmed by that popup.
+     */
     async function checkoutFromProceed(page, preferredButton, firstProceedDone) {
+        // ---- Phase 2: first Proceed -> payment page -> final Proceed ----
         try {
             if (!firstProceedDone) await clickFirstProceed(page, preferredButton);
 
             await waitForPaymentProceed(page);
             console.log('Payment page Proceed button is visible.');
 
+            // Click the final "Proceed" button on the payment gateway
             await page.click('button#regi_continue:has-text("Proceed")');
             console.log('Clicked final "Proceed" button on Payment Gateway.');
         } catch (error) {
-            if (error && (error.restartFromDate || error.skipUser)) throw error;
+            if (error && (error.restartFromDate || error.skipUser)) throw error; // the site gave a known message
             const visibleButtons = (await page.locator('button:visible').allInnerTexts())
                 .map((text) => text.trim())
                 .filter(Boolean)
@@ -2377,6 +2596,7 @@ function createBot(botId) {
             throw new Error(`Checkout did not reach the payment step: ${error.message.split('\n')[0]}`);
         }
 
+        // ---- Phase 3: confirm the booking really happened ----
         const confirmed = await verifyBookingSuccess(page);
         if (!confirmed) {
             throw new Error('Booking not confirmed: the Booking Confirmation popup ("transaction is successful") did not appear. These pilgrims stay in the remaining list and will be booked again.');
@@ -2391,21 +2611,22 @@ function createBot(botId) {
     // --- 4. EXECUTION ---
     // -------------------------------------------------------------------------
 
-    let HEADLESS = false; // Default to visible window so manual AWS WAF security checks can be completed
+    let HEADLESS = true;
     let USE_INSTALLED_CHROME = false;
 
+    /** Called by server.js. cfg comes from the UI. */
     async function run(cfg, logFn, progFn) {
         LOG = logFn;
         progressFn = progFn || (() => {});
-        HEADLESS = cfg.headless === true; // Only run headless when explicitly requested in cfg
-        USE_INSTALLED_CHROME = !!cfg.useInstalledChrome;
-        console.log(`Build: low-memory v4 (bot.js). Up to ${MAX_SESSIONS} browser sessions at once, headless ${HEADLESS ? 'on' : 'off'}, lite mode ${LITE_MODE && HEADLESS ? 'on' : 'off'}.`);
+        console.log(`Build: low-memory v4 (bot.js). Up to ${MAX_SESSIONS} browser sessions at once, lite mode ${LITE_MODE ? 'on' : 'off'}.`);
         {
             const m = memoryInfo();
             const need = BASE_MB + Math.min(MAX_SESSIONS, GUARANTEED_SESSIONS) * SESSION_MB;
             console.log(`Memory: ${m.limitMB} MB total, ${m.usedMB} MB used. The first ${GUARANTEED_SESSIONS} bots start without waiting (about ${need} MB when all are open). If memory ever runs out, the oldest browser session is closed and reopened, so the server does not crash.`);
         }
         STOPPED = false;
+        // The same bot object is reused for every Start, so everything left over from the previous run is cleared here:
+        // a Start after a Stop behaves exactly like the very first start.
         wishlistExpected = false;
         wishlistExpectTries = 0;
         wishlistAddOk = 0;
@@ -2428,6 +2649,8 @@ function createBot(botId) {
         MAX_RETRIES = cfg.maxRetries || 5;
         RETRY_DELAY_MS = (cfg.retryDelaySec || 5) * 1000;
         COOLDOWN_MS = (cfg.cooldownSec || 60) * 1000;
+        HEADLESS = cfg.headless !== false;
+        USE_INSTALLED_CHROME = !!cfg.useInstalledChrome;
         await runBookingBot();
     }
 
