@@ -903,7 +903,7 @@ function createBot(botId) {
 async function loginAndOpenBookingPage(page, remaining) {
     await waitLoginTurn();
 
-    await page.goto('https://sabarimalaonline.org/#/darshan', {
+    await page.goto('https://sabarimalaonline.org/#/login', {
         waitUntil: 'domcontentloaded'
     });
 
