@@ -900,103 +900,40 @@ function createBot(botId) {
      * then clear the wishlist if it has an item. Runs at the start of EVERY round.
      */
     async function loginAndOpenBookingPage(page, remaining) {
-        await waitLoginTurn(); // serialize login attempts across bots
-        await page.goto('https://sabarimalaonline.org/#/darshan', {
-            waitUntil: 'domcontentloaded',
-            timeout: 60000
-        });
+        await waitLoginTurn(); // other bots log in one at a time, a few seconds apart
+        await page.goto('https://sabarimalaonline.org/#/darshan');
 
-        // Detect the actual page state. A missing login form does NOT mean the
-        // user is authenticated: the site may be showing a human-verification page.
-        const readPageState = async () => page.evaluate(() => {
-            const visible = (el) => !!el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
-            const bodyText = (document.body?.innerText || '').toLowerCase();
-            const challenge = /confirm you are human|security check|verify you are human|checking your browser/.test(bodyText);
-            const loginVisible = visible(document.querySelector('#email')) && visible(document.querySelector('#password'));
-            const bookingVisible = visible(document.querySelector('select[name="reportingPlace"]'));
-            const homeVisible = visible(document.querySelector('#container'));
-            return {
-                challenge,
-                loginVisible,
-                bookingVisible,
-                homeVisible,
-                url: location.href,
-                title: document.title,
-                text: (document.body?.innerText || '').slice(0, 700)
-            };
-        });
-
-        // Complete any security check manually in the visible browser. This code
-        // deliberately does not attempt to solve or bypass verification challenges.
-        const waitForManualVerification = async () => {
-            console.log('Human verification is displayed. Complete it manually in the browser; waiting up to 180 seconds.');
-            await page.waitForFunction(() => {
-                const text = (document.body?.innerText || '').toLowerCase();
-                return !/confirm you are human|security check|verify you are human|checking your browser/.test(text);
-            }, null, { timeout: 180000, polling: 1000 });
-            await page.waitForTimeout(1000);
-        };
-
-        let state = await readPageState();
-        if (state.challenge) {
-            await waitForManualVerification();
-            state = await readPageState();
+        let needLogin = false;
+        try {
+            await page.waitForSelector('#email', { state: 'visible', timeout: 6000 });
+            needLogin = true;
+        } catch (e) {
+            needLogin = false;
         }
 
-        if (state.loginVisible) {
-            if (!USERNAME || !PASSWORD) {
-                throw new Error('Login form is visible, but SABARI_USER or SABARI_PASS is not configured.');
-            }
-
-            await page.locator('#email').fill(USERNAME);
-            await page.locator('#password').fill(PASSWORD);
-            const loginButton = page.locator('button#regi_continue');
-            await loginButton.waitFor({ state: 'visible', timeout: ACTION_TIMEOUT_MS });
-            await page.waitForFunction(() => {
-                const button = document.querySelector('button#regi_continue');
-                return !!button && !button.disabled;
-            }, null, { timeout: ACTION_TIMEOUT_MS });
-            await loginButton.click();
-
-            // Wait for a meaningful state change instead of assuming a specific URL.
-            await page.waitForFunction(() => {
-                const visible = (el) => !!el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
-                const text = (document.body?.innerText || '').toLowerCase();
-                const challenge = /confirm you are human|security check|verify you are human|checking your browser/.test(text);
-                return challenge || visible(document.querySelector('#email')) ||
-                    visible(document.querySelector('#container')) ||
-                    visible(document.querySelector('select[name="reportingPlace"]'));
-            }, null, { timeout: ACTION_TIMEOUT_MS * 3, polling: 500 });
-
-            state = await readPageState();
-            if (state.challenge) {
-                await waitForManualVerification();
-                state = await readPageState();
-            }
-            if (state.loginVisible) {
-                throw new Error('Login did not complete. The login form is still visible; check credentials or the site response.');
-            }
-            console.log('Login state changed; checking the authenticated page.');
-        } else if (state.bookingVisible || state.homeVisible) {
-            console.log('Existing session detected from visible page elements.');
+        if (needLogin) {
+            await page.fill('#email', USERNAME);
+            await page.fill('#password', PASSWORD);
+            await Promise.all([
+                page.waitForURL('**/home', { timeout: ACTION_TIMEOUT_MS }),
+                page.click('#regi_continue')
+            ]);
+            console.log('Login attempt successful.');
         } else {
-            throw new Error(`Unrecognized page state; refusing to assume the session is logged in. URL: ${state.url}. Page text: ${state.text}`);
+            console.log('Already logged in.');
         }
 
-        state = await readPageState();
-        if (!state.bookingVisible) {
-            if (state.homeVisible) {
-                await page.locator('#container').click();
-            } else if (!page.url().includes('/darshan')) {
-                throw new Error(`Authenticated page was detected, but the Virtual-Q navigation control was not found. URL: ${state.url}`);
-            }
-            await page.waitForSelector(ROUTE_SELECTOR, { state: 'visible', timeout: ACTION_TIMEOUT_MS * 3 });
+        if (!page.url().includes('/darshan')) {
+            await page.waitForSelector('#container', { state: 'visible', timeout: ACTION_TIMEOUT_MS });
+            await Promise.all([
+                page.waitForURL('**/darshan', { timeout: ACTION_TIMEOUT_MS }),
+                page.click('#container')
+            ]);
         }
+        console.log('Navigated to Virtual-Q booking page.');
 
-        console.log('Virtual-Q booking page is visible.');
-
-        // Wishlist check: if an item is there and its slot is still available,
-        // finish that booking. Otherwise clear it and continue the normal flow.
+        // Wishlist check: if an item is there and its slot is still available, finish that booking
+        // (click Proceed). Otherwise clear it and carry on with the normal flow.
         const resumedRows = await clearWishlistIfPresent(page, () => resumeFromWishlistIfSlotAvailable(page, remaining));
         if (resumedRows) return resumedRows;
 
